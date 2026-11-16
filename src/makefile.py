@@ -2293,7 +2293,11 @@ def install_gcl_system() -> None:
             shutil.rmtree(launcher)
         else:
             launcher.unlink()
-    launcher.symlink_to(install_dir / "gcl")
+    # Use a RELATIVE symlink so it survives a home-directory rename
+    # (the installer renames /home/gnuchanos to /home/<user>). An absolute
+    # symlink would break because its target still names the old home.
+    rel_target = os.path.relpath(install_dir / "gcl", bin_dir)
+    launcher.symlink_to(rel_target)
     _chown_to_invoking_user(launcher)
     _ensure_path_in_shell(bin_dir)
     # The profiles were written by root as well when sudo was used.
