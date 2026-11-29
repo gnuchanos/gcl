@@ -688,7 +688,7 @@ void tree_scan_node(Editor *ed, const char *dir, int depth, int max_depth) {
     for (int i = 0; i < n; i++) {
         char full[4096];
         snprintf(full, sizeof(full), "%s/%s", dir, e[i]);
-        if (!fs_is_dir(full) && is_supported_ext(e[i])) tree_add(&ed->tree, full, 0, depth);
+        if (!fs_is_dir(full)) tree_add(&ed->tree, full, 0, depth);
     }
     for (int i = 0; i < n; i++) free(e[i]);
     free(e);

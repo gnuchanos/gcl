@@ -1,11 +1,13 @@
-/* ide_clipboard.c — Windows system clipboard access.
+/* ide_clipboard.c — system clipboard access for the IDE editor.
  *
  * windows.h cannot be compiled in the same translation unit as raylib
  * (CloseWindow/ShowCursor/Rectangle collide). That is why the clipboard code
- * is kept in a separate TU; gcl_ide_editor.c only calls this API.
+ * is kept in a separate TU.
  *
- * Unicode support: CF_TEXT (ANSI) corrupts Turkish characters (ş, ğ, ı...)
- * into '?'. That is why CF_UNICODETEXT is used with UTF-8 ↔ UTF-16 conversion.
+ * - Windows: native Win32 clipboard with UTF-8 <-> UTF-16 conversion so
+ *   non-ASCII text is preserved correctly.
+ * - Linux/other: raylib clipboard API (GLFW-backed), which integrates with the
+ *   system clipboard when a window/context is active.
  */
 
 #include "gcl_ide_clipboard.h"
@@ -28,11 +30,13 @@ static char *utf16_to_utf8(const wchar_t *src, size_t srclen) {
     return out;
 }
 
+#else
+#include "raylib.h"
 #endif
 
 void gcl_ide_clipboard_set_text(const char *text, size_t len) {
-#ifdef _WIN32
     if (!text) return;
+#ifdef _WIN32
     if (!OpenClipboard(NULL)) return;
     EmptyClipboard();
     /* UTF-8 → UTF-16: Turkish characters are preserved (no '?' corruption). */
@@ -52,6 +56,18 @@ void gcl_ide_clipboard_set_text(const char *text, size_t len) {
         }
     }
     CloseClipboard();
+#else
+    /* raylib expects a null-terminated string. */
+    if (text[len] == '\0') {
+        SetClipboardText(text);
+    } else {
+        char *tmp = (char *)malloc(len + 1);
+        if (!tmp) return;
+        memcpy(tmp, text, len);
+        tmp[len] = '\0';
+        SetClipboardText(tmp);
+        free(tmp);
+    }
 #endif
 }
 
@@ -80,6 +96,12 @@ char *gcl_ide_clipboard_get_text(void) {
     CloseClipboard();
     return out;
 #else
-    return NULL;
+    const char *clip = GetClipboardText();
+    if (!clip) return NULL;
+    size_t n = strlen(clip);
+    char *out = (char *)malloc(n + 1);
+    if (!out) return NULL;
+    memcpy(out, clip, n + 1);
+    return out;
 #endif
 }
