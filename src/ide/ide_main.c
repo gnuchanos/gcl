@@ -1496,7 +1496,7 @@ int gcl_ide_run(const char *path) {
         DrawRectangleRec(status_rect, t.status_bg);
         char status[2300];
         if (ed.running) {
-            const char *step_msg = ed.status_msg[0] ? ed.status_msg : "Building...";
+            const char *step_msg = ed.status_msg[0] ? ed.status_msg : "Running...";
             DrawText(step_msg, (int)(status_rect.x + 8), (int)(status_rect.y + 6), font_sz - 2, t.accent);
         } else {
             snprintf(status, sizeof(status), "GCL IDE | %s", ed.tab_count > 0 && ed.active_tab >= 0 ? (ed.tabs[ed.active_tab].path ? path_basename(ed.tabs[ed.active_tab].path) : "untitled") : "No file open");
@@ -1616,7 +1616,7 @@ int gcl_ide_run(const char *path) {
         EndDrawing();
     }
 
-    /* Terminate the still-running external process (Run/Project run) when the IDE closes */
+    /* Terminate the still-running external process (Run/Project run/Preview) on close. */
     gcl_ide_proc_kill(&ed);
 
     for (int i = 0; i < ed.tab_count; i++) gcl_ide_buffer_free(&ed.tabs[i]);

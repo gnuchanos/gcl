@@ -33,10 +33,13 @@
    When the "Run" command is executed synchronously via popen/fgets, the IDE locks up and
    the child process remains open when the IDE closes. This structure starts the process asynchronously,
    collects output every frame, and terminates the process when the IDE closes.
+   Shell commands use the legacy command path; argv launches avoid a shell.
    Windows: CreateProcess + pipe; POSIX: fork/exec + pipe. */
 typedef struct Editor Editor;
 typedef struct GclIdeProcess GclIdeProcess;
 void gcl_ide_proc_start(Editor *ed, const char *cmd, const char *label, FILE *logf);
+void gcl_ide_proc_start_argv(Editor *ed, const char *const argv[],
+                             const char *label, FILE *logf);
 void gcl_ide_proc_poll(Editor *ed);
 void gcl_ide_proc_kill(Editor *ed);
 
@@ -121,8 +124,10 @@ typedef enum {
     MACT_ABOUT,
     MACT_NEW_PROJECT,
     MACT_OPEN_PROJECT,
+    MACT_PREVIEW_PROJECT,
     MACT_RUN_PROJECT,
     MACT_BUILD_PROJECT,
+    MACT_STOP_PROCESS,
     MACT_HELP
 } MenuAction;
 
@@ -327,6 +332,7 @@ typedef struct Editor {
     int new_project_open_luaraylib;
     int new_project_open_python;
     int new_project_open_pyraylib;
+    int new_project_engine_project;
 
     /* Yeni Proje Paneli (ide_new_project.c)
        GCL her zaman ana çekirdek; Lua ve Python bağımsız embed toggle'ları.
@@ -487,6 +493,8 @@ void editor_run_program(Editor *ed);
 
 /* project */
 void project_find_gcdata(Editor *ed, char *out, size_t outsz);
+int editor_project_is_engine(Editor *ed);
+void editor_preview_project(Editor *ed);
 void editor_run_project(Editor *ed);
 void run_project_dialog(Editor *ed);
 void editor_build_project(Editor *ed);

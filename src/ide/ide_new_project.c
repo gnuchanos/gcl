@@ -63,6 +63,7 @@ static void npd_sync_raygui_style(const GclIdeTheme *t, int font_sz) {
 void ide_new_project_open(Editor *ed) {
     ed->project_dialog_open = 1;
     ed->project_name_input[0] = '\0';
+    ed->new_project_engine_project = 0;
     ed->new_project_gcl_scene = 0;
     ed->new_project_gcl_raylib = 0;
     ed->new_project_lua_scene = 0;
@@ -148,6 +149,7 @@ void ide_new_project_draw(Editor *ed, int w, int h, int font_sz, const GclIdeThe
     int content_h = 40
         + (lbl_h + 6 + tb_h + 14)     /* Name */
         + (lbl_h + 6 + tb_h + 14)     /* Location */
+        + 62                          /* Project type */
         + (box_h + 8)                 /* GCL Core */
         + (box_h + 8)                 /* Lua */
         + (box_h + 12)                /* Python */
@@ -228,9 +230,36 @@ void ide_new_project_draw(Editor *ed, int w, int h, int font_sz, const GclIdeThe
     }
     y += tb_h + 14;
 
-    /* ---- GCL Core ---- */
-    GuiGroupBox((Rectangle){ (float)cx, (float)y, (float)cw, (float)box_h }, "GCL Core");
+    /* ---- Project type ---- */
+    GuiGroupBox((Rectangle){ (float)cx, (float)y, (float)cw, 54.0f },
+                "Project Type");
     {
+        int button_gap = 8;
+        int button_width = (cw - 20 - button_gap) / 2;
+        Rectangle core_bounds = {
+            (float)(cx + 10), (float)(y + 20), (float)button_width, 28.0f
+        };
+        Rectangle engine_bounds = {
+            core_bounds.x + core_bounds.width + (float)button_gap,
+            core_bounds.y, (float)button_width, 28.0f
+        };
+        int engine_project = ed->new_project_engine_project;
+        if (ui_button(core_bounds, "GCL Core", t, fs))
+            ed->new_project_engine_project = 0;
+        if (ui_button(engine_bounds, "GCL Engine", t, fs))
+            ed->new_project_engine_project = 1;
+        if (engine_project) {
+            DrawRectangleLinesEx(engine_bounds, 2.0f, t->accent);
+        } else {
+            DrawRectangleLinesEx(core_bounds, 2.0f, t->accent);
+        }
+    }
+    y += 62;
+
+    /* ---- GCL Core ---- */
+    if (!ed->new_project_engine_project) {
+      GuiGroupBox((Rectangle){ (float)cx, (float)y, (float)cw, (float)box_h }, "GCL Core");
+      {
         int gx = cx + 10;
         int gy = y + 22;
         bool rl_on = (ed->new_project_gcl_raylib != 0);
@@ -245,8 +274,15 @@ void ide_new_project_draw(Editor *ed, int w, int h, int font_sz, const GclIdeThe
         if (rl_on) {
             npd_scene_buttons(ed, gx + tw + 90, gy, &ed->new_project_gcl_scene, t, fs);
         }
+      }
+      y += box_h + 8;
+    } else {
+        GuiGroupBox((Rectangle){ (float)cx, (float)y, (float)cw, 54.0f },
+                    "GCL Engine");
+        DrawText("Scene editing runs in gcl-engine; Raylib templates are disabled.",
+                 cx + 10, y + 23, fs - 2, t->text);
+        y += 62;
     }
-    y += box_h + 8;
 
     /* ---- Embedded Lua ---- */
     GuiGroupBox((Rectangle){ (float)cx, (float)y, (float)cw, (float)box_h }, "Embedded Lua");
@@ -262,7 +298,7 @@ void ide_new_project_draw(Editor *ed, int w, int h, int font_sz, const GclIdeThe
         lua_on = ed->new_project_open_lua;
         const char *state = lua_on ? "Enabled" : "Disabled";
         DrawText(state, gx + tw + 8, gy + 6, fs, lua_on ? t->accent : t->gutter);
-        if (lua_on) {
+        if (lua_on && !ed->new_project_engine_project) {
             npd_scene_buttons(ed, gx + tw + 90, gy, &ed->new_project_lua_scene, t, fs);
         }
     }
@@ -282,7 +318,7 @@ void ide_new_project_draw(Editor *ed, int w, int h, int font_sz, const GclIdeThe
         py_on = ed->new_project_open_python;
         const char *state = py_on ? "Enabled" : "Disabled";
         DrawText(state, gx + tw + 8, gy + 6, fs, py_on ? t->accent : t->gutter);
-        if (py_on) {
+        if (py_on && !ed->new_project_engine_project) {
             npd_scene_buttons(ed, gx + tw + 90, gy, &ed->new_project_python_scene, t, fs);
         }
     }

@@ -133,16 +133,16 @@ Raylib.EndMode3D(void);
 #define FPS_DEFAULT_MOVE_SPEED 1.0f
 #define FPS_MOVE_SPEED_MAX     20.0f /* ust sinir: isinlanma degil yurume */
 #define FPS_JUMP_SPEED       6.0f /* impulse of SPACE, in units per second */
-/* CameraSpeed: KAMERANIN DONME (BAKIS) HIZININ CARPANI (slot 29). Bu bir
-   sabit DEGIL, yalnizca `CameraSpeed` hic yazilmadiginda gecerli olan
-   varsayilandir. 0.15 = fare deltasinin dogrudan dereceye cevrim orani.
+/* CameraSpeed: KAMERANIN DONME (BAKIS) HIZININ CARPANI (slot 29).
+   1.0 varsayilan carpandir; fare deltasi 0.15 derece/piksel ile donusturulur.
 
    DIKKAT - ADI `FPS_DEFAULT_MOVE_SPEED` ILE KARISTIRILMAMALIDIR: yukaridaki
    yurumeyi olcekler, bu bakisi. */
-#define FPS_DEFAULT_TURN_SPEED 0.15f
+#define FPS_DEFAULT_TURN_SPEED 1.0f
+/* Temel fare hassasiyeti; CameraSpeed bunun carpanidir. */
+#define FPS_LOOK_DEGREES_PER_PIXEL 0.15f
 /* Ust sinir. Sinirsiz birakmak bir kilitlenme yoludur (1e300 * delta) ve
-   cok buyuk bir deger bakisi kullanilamaz yapar. 20 = varsayilanin ~133
-   kati; hala oynanabilir. */
+   cok buyuk bir deger bakisi kullanilamaz yapar. 20 = varsayilanin 20 kati. */
 #define FPS_TURN_SPEED_MAX   20.0f
 #define FPS_PITCH_LIMIT      89.0f
 #define FPS_DEG2RAD          0.017453292519943295
@@ -331,6 +331,19 @@ static float turn_speed(void) {
     if (!(s > 0.0)) return FPS_DEFAULT_TURN_SPEED;
     if (s > (double)FPS_TURN_SPEED_MAX) return FPS_TURN_SPEED_MAX;
     return (float)s;
+}
+
+typedef void (*GclRenderUnscaleMouseDeltaFn)(double *, double *);
+
+static GclRenderUnscaleMouseDeltaFn render_unscale_mouse_delta(void) {
+    static GclRenderUnscaleMouseDeltaFn fn;
+    static int tried;
+    if (!tried) {
+        tried = 1;
+        fn = (GclRenderUnscaleMouseDeltaFn)gcl_module_symbol(
+            "RaylibRender.dll", "gcl_render_unscale_mouse_delta");
+    }
+    return fn;
 }
 
 /* Feet position + player height = eye position.
@@ -660,6 +673,11 @@ static void swim_move(float dt, int key_fwd, int key_bwd,
     float k = FPS_SWIM_DRAG * dt;
     if (k > 1.0f) k = 1.0f;
 
+    /* Discard the last airborne fall speed on the first wet frame. Without
+       this, the drag takes several seconds to cancel gravity-built velocity
+       and the player keeps sinking despite swim controls. */
+    if (!g_was_swimming) g_vel_y = 0.0f;
+
     /* --- yatay: ayni yon vektoru, yuzme hiziyla --- */
     if (dir_len > 0.0f) {
         float step = FPS_SWIM_MOVE_SPEED * spd * dt;
@@ -846,23 +864,29 @@ static double fn_look(int argc, const char **argv) {
 
     /* FPS gorunumu: fare pencereye KILITLENIR (ilk Look() cagrisinda bir kez).
        Kilit olmadan fare pencereyi terk eder, raylib delta uretmez ve bakis
-       donmez. DisableCursor hem imleci gizler hem de onu her karede pencere
-       merkezine geri cekerek sonsuz donusu mumkun kilar. */
-    if (!g_cursor_locked) { DisableCursor(); g_cursor_locked = 1; }
+       donmez. DisableCursor once pencere merkezine tasir, sonra imleci kilitler. */
+    int just_locked = !g_cursor_locked;
+    if (just_locked) { DisableCursor(); g_cursor_locked = 1; }
 
     /* Fare sag (delta.x > 0) SAGA bakmali, yani yaw AZALMALI: artan yaw
        forward'i +Z'den +X'e dondurur ve bu, ekranda SOLA donustur (sag vektor
        -X'tir; bkz. basis()). Ayni sekilde raylib'in y ekseni ASAGI buyur, bu
        yuzden asagi fare (delta.y > 0) asagi bakmali, yani pitch AZALMALI:
        pitch > 0 yukari bakar (build_camera: ty = ey + sin(pitch) * 10). */
-    Vector2 delta = GetMouseDelta();
+    /* DisableCursor() first warps the pointer to the window center. Ignore
+       that warp so the starting cursor position cannot rotate the camera. */
+    Vector2 delta = just_locked ? (Vector2){0.0f, 0.0f} : GetMouseDelta();
+    double delta_x = (double)delta.x;
+    double delta_y = (double)delta.y;
+    GclRenderUnscaleMouseDeltaFn unscale = render_unscale_mouse_delta();
+    if (unscale) unscale(&delta_x, &delta_y);
     /* KAMERA DONME HIZI BURADAN OKUNUR (slot 29, `PLAYER.CameraSpeed`).
        `turn_speed()` varsayilani ve ust siniri uygular; iki eksen birlikte
        olceklenir. */
     {
-        float turn = turn_speed();
-        g_slot[S_ROT_X] -= (double)delta.x * (double)turn;
-        g_slot[S_ROT_Y] -= (double)delta.y * (double)turn;
+        float turn = turn_speed() * FPS_LOOK_DEGREES_PER_PIXEL;
+        g_slot[S_ROT_X] -= delta_x * (double)turn;
+        g_slot[S_ROT_Y] -= delta_y * (double)turn;
     }
     if (g_slot[S_ROT_Y] >  FPS_PITCH_LIMIT) g_slot[S_ROT_Y] =  FPS_PITCH_LIMIT;
     if (g_slot[S_ROT_Y] < -FPS_PITCH_LIMIT) g_slot[S_ROT_Y] = -FPS_PITCH_LIMIT;

@@ -6,12 +6,18 @@
  *   gcl -debug -run file.gcsf       run a GCL script
  *   gcl -luarun file.lua            run a Lua script
  *   gcl -pyrun file.py              run a Python script
+ *   run file.gcsf                   run a GCL script (installed alias)
+ *   luarun file.lua                 run a Lua script (installed alias)
+ *   pyrun file.py                   run a Python script (installed alias)
+ *   gcl -engine project.gcdata    open a scene in the 3D preview
  *   gcl -build project.gcdata -o d  build a project (exe + gcBundle)
  *   gcl -new path [--lua|--python]  create a project skeleton
  */
 
 #define _GNU_SOURCE   /* for the realpath prototype (POSIX.1-2008; required under -std=c99) */
+#include <errno.h>
 #include <stdio.h>
+#include <stdint.h>
 #include <stdlib.h>
 #include <string.h>
 #include <sys/stat.h>
@@ -116,6 +122,61 @@ static void get_exe_dir(char *out, size_t outsz) {
     if (!out[0]) snprintf(out, outsz, ".");
 }
 
+static int run_engine(int argc, char **argv) {
+    char exe_dir[4096] = { 0 };
+    char engine_path[8192];
+    char **engine_argv;
+    int written;
+    int i;
+    if (argc < 1 || !argv) {
+        fprintf(stderr, "usage: gcl -engine <project.gcdata> [engine options]\n");
+        return 2;
+    }
+    get_exe_dir(exe_dir, sizeof(exe_dir));
+#ifdef _WIN32
+    written = snprintf(engine_path, sizeof(engine_path),
+                       "%s\\gcl-engine.exe", exe_dir);
+#else
+    written = snprintf(engine_path, sizeof(engine_path),
+                       "%s/gcl-engine", exe_dir);
+#endif
+    if (written < 0 || (size_t)written >= sizeof(engine_path)) {
+        fprintf(stderr, "Error: gcl-engine path is too long\n");
+        return 1;
+    }
+    engine_argv = (char **)calloc((size_t)argc + 1, sizeof(*engine_argv));
+    if (!engine_argv) {
+        fprintf(stderr, "Error: out of memory while starting gcl-engine\n");
+        return 1;
+    }
+    engine_argv[0] = engine_path;
+    for (i = 0; i < argc; ++i) engine_argv[i + 1] = argv[i];
+#ifdef _WIN32
+    {
+        intptr_t result = _spawnv(_P_WAIT, engine_path,
+                                  (const char *const *)engine_argv);
+        if (result == -1) {
+            int error_code = errno;
+            fprintf(stderr, "Error: could not start gcl-engine '%s': %s\n",
+                    engine_path, strerror(error_code));
+            free(engine_argv);
+            return 127;
+        }
+        free(engine_argv);
+        return (int)result;
+    }
+#else
+    execv(engine_path, engine_argv);
+    {
+        int error_code = errno;
+        fprintf(stderr, "Error: could not start gcl-engine '%s': %s\n",
+                engine_path, strerror(error_code));
+    }
+    free(engine_argv);
+    return 127;
+#endif
+}
+
 static int run_ide(const char *path) {
     char exe_dir[4096] = { 0 };
     get_exe_dir(exe_dir, sizeof(exe_dir));
@@ -211,6 +272,15 @@ int gcb_build_project_runtime(const char *project_dir, const char *runtime_dir,
 const char *gcl_os_name(void);
 int gcl_ensure_dir(const char *dir);
 int gcl_clear_dir_contents(const char *dir);
+
+static int project_name_is_single_basename(const char *name) {
+    if (!name || !name[0] || strcmp(name, ".") == 0 || strcmp(name, "..") == 0)
+        return 0;
+    for (const char *p = name; *p; ++p) {
+        if (*p == '/' || *p == '\\') return 0;
+    }
+    return 1;
+}
 
 /* ---------- Read file ---------- */
 static int path_is_dir(const char *p) {
@@ -646,7 +716,11 @@ static int new_project(const char *path, int with_lua, int with_luaraylib, int w
         fprintf(f, "  \"gcl_external_path\": \"external\",\n");
         fprintf(f, "  \"python_import_path\": \"scripts\",\n");
         fprintf(f, "  \"lua_import_path\": \"scripts\",\n");
-        fprintf(f, "  \"raylib_asset_directory_path\": \"assets\"\n");
+        fprintf(f, "  \"raylib_asset_directory_path\": \"assets\",\n");
+        fprintf(f, "  \"ecs\": {\n");
+        fprintf(f, "    \"schema_version\": 1,\n");
+        fprintf(f, "    \"entities\": []\n");
+        fprintf(f, "  }\n");
         fprintf(f, "}\n");
         fclose(f);
     }
@@ -783,11 +857,14 @@ static int build_project(const char *gcdata, const char *out_dir_arg) {
         }
         free(data);
     }
-    /* The project name must be ONLY a file name — trim leading / \ path separators.
-       Otherwise a subpath is created inside out_dir (e.g. "test_project//_31_final.exe"). */
+    /* Metadata controls several output paths; reject path components before using it. */
+    if (!project_name_is_single_basename(name)) {
+        fprintf(stderr, "Error: project_name must be a single file name\n");
+        return 1;
+    }
     {
         char *nm = name;
-        while (*nm == '/' || *nm == '\\' || *nm == '.') nm++;
+        while (*nm == '.') nm++;
         if (!*nm) nm = "project";
         memmove(name, nm, strlen(nm) + 1);
         /* also clean invalid characters: space and : ? * " < > | */
@@ -812,8 +889,14 @@ static int build_project(const char *gcdata, const char *out_dir_arg) {
 
     /* Create the output directory (otherwise the gcBundle cannot be written)
        and clear stale files from prior builds before writing a fresh bundle. */
-    gcl_ensure_dir(out_dir);
-    gcl_clear_dir_contents(out_dir);
+    if (gcl_ensure_dir(out_dir) != 0) {
+        fprintf(stderr, "Error: could not create output directory '%s'\n", out_dir);
+        return 1;
+    }
+    if (gcl_clear_dir_contents(out_dir) != 0) {
+        fprintf(stderr, "Error: could not safely clean output directory '%s'\n", out_dir);
+        return 1;
+    }
 
     /* Runtime directory = build/<os>/ where the running gcl.exe lives (under Library/).
        Doc: ".gcBundle — all runtime and dll or so in this place". */
@@ -888,65 +971,65 @@ static int build_project(const char *gcdata, const char *out_dir_arg) {
    Delegates to the system's pip (python -m pip), so a GCL project can install
    the Python libraries its scripts import without leaving the gcl CLI. */
 static int pypip(int argc, char **argv) {
-    /* Map "remove" -> "uninstall" (pip's real command) for convenience. */
-    char *fixed_argv[16];
-    int fixed_argc = 0;
-    if (argc > 0 && fixed_argc < 16) {
-        if (strcmp(argv[0], "remove") == 0) {
-            fixed_argv[fixed_argc++] = "uninstall";
-        } else {
-            fixed_argv[fixed_argc++] = (char *)argv[0];
-        }
-    }
-    for (int i = 1; i < argc && fixed_argc < 16; i++) {
-        fixed_argv[fixed_argc++] = (char *)argv[i];
+    if (argc < 0 || (argc > 0 && !argv) ||
+        (size_t)argc > SIZE_MAX / sizeof(char *) - 4) {
+        fprintf(stderr, "Invalid pip arguments\n");
+        return 2;
     }
 
-    /* Build the command: python -m pip <args...> */
-    char cmd[4096];
-    size_t pos = 0;
+    char **pip_argv = calloc((size_t)argc + 4, sizeof(*pip_argv));
+    if (!pip_argv) {
+        perror("calloc");
+        return 1;
+    }
 #ifdef _WIN32
-    pos += (size_t)snprintf(cmd + pos, sizeof(cmd) - pos, "python -m pip ");
+    pip_argv[0] = "python";
 #else
-    pos += (size_t)snprintf(cmd + pos, sizeof(cmd) - pos, "python3 -m pip ");
+    pip_argv[0] = "python3";
 #endif
-    for (int i = 0; i < fixed_argc; i++) {
-        const char *a = fixed_argv[i];
-        /* Quote arguments that contain spaces. */
-        if (strchr(a, ' ') || strchr(a, '"')) {
-            pos += (size_t)snprintf(cmd + pos, sizeof(cmd) - pos, "\"");
-            for (const char *c = a; *c && pos + 2 < sizeof(cmd); c++) {
-                if (*c == '"') pos += (size_t)snprintf(cmd + pos, sizeof(cmd) - pos, "\\\"");
-                else pos += (size_t)snprintf(cmd + pos, sizeof(cmd) - pos, "%c", *c);
-            }
-            pos += (size_t)snprintf(cmd + pos, sizeof(cmd) - pos, "\"");
-        } else {
-            pos += (size_t)snprintf(cmd + pos, sizeof(cmd) - pos, "%s", a);
+    pip_argv[1] = "-m";
+    pip_argv[2] = "pip";
+    for (int i = 0; i < argc; ++i) {
+        if (!argv[i]) {
+            fprintf(stderr, "Invalid pip argument\n");
+            free(pip_argv);
+            return 2;
         }
-        if (i + 1 < fixed_argc && pos + 2 < sizeof(cmd)) {
-            pos += (size_t)snprintf(cmd + pos, sizeof(cmd) - pos, " ");
-        }
+        pip_argv[i + 3] = i == 0 && strcmp(argv[i], "remove") == 0
+            ? "uninstall" : argv[i];
     }
-    cmd[sizeof(cmd) - 1] = '\0';
 
+    printf("> %s -m pip (arguments passed directly)\n", pip_argv[0]);
+    fflush(stdout);
 #ifdef _WIN32
-    printf("> %s\n", cmd);
-    fflush(stdout);
-    return system(cmd);
+    intptr_t status = _spawnvp(_P_WAIT, pip_argv[0], (const char *const *)pip_argv);
+    if (status == -1) {
+        perror("_spawnvp");
+        status = 1;
+    }
+    free(pip_argv);
+    return (int)status;
 #else
-    printf("> %s\n", cmd);
-    fflush(stdout);
     pid_t pid = fork();
-    if (pid < 0) { perror("fork"); return 1; }
+    if (pid < 0) {
+        perror("fork");
+        free(pip_argv);
+        return 1;
+    }
     if (pid == 0) {
-        execlp("sh", "sh", "-c", cmd, (char *)NULL);
-        perror("sh");
+        execvp(pip_argv[0], pip_argv);
+        perror(pip_argv[0]);
         _exit(127);
     }
     int status = 0;
     while (waitpid(pid, &status, 0) < 0) {
-        if (errno != EINTR) { perror("waitpid"); return 1; }
+        if (errno != EINTR) {
+            perror("waitpid");
+            free(pip_argv);
+            return 1;
+        }
     }
+    free(pip_argv);
     return WIFEXITED(status) ? WEXITSTATUS(status) : 1;
 #endif
 }
@@ -963,7 +1046,7 @@ static int pyhost(const char *port_str) {
     int port = (int)parsed_port;
     char cmd[1024];
 #ifdef _WIN32
-    snprintf(cmd, sizeof(cmd), "python -m http.server %d", port);
+    snprintf(cmd, sizeof(cmd), "python -m http.server %d --bind 127.0.0.1", port);
     printf("Serving HTTP on http://localhost:%d\n", port);
     printf("Press Ctrl+C to stop.\n");
     fflush(stdout);
@@ -980,7 +1063,8 @@ static int pyhost(const char *port_str) {
         return 1;
     }
     if (pid == 0) {
-        execlp("python3", "python3", "-m", "http.server", port_arg, (char *)NULL);
+        execlp("python3", "python3", "-m", "http.server", port_arg,
+               "--bind", "127.0.0.1", (char *)NULL);
         perror("python3");
         _exit(127);
     }
@@ -995,6 +1079,14 @@ static int pyhost(const char *port_str) {
 #endif
 }
 
+static const char *program_basename(const char *path) {
+    const char *base = path ? path : "";
+    for (const char *p = base; *p; ++p) {
+        if (*p == '/' || *p == '\\') base = p + 1;
+    }
+    return base;
+}
+
 /* ---------- Usage ---------- */
 static void usage(void) {
     fprintf(stderr,
@@ -1003,6 +1095,10 @@ static void usage(void) {
         "  gcl -debug -run file.gcsf\n"
         "  gcl -luarun file.lua\n"
         "  gcl -pyrun file.py\n"
+        "  run file.gcsf [args...]\n"
+        "  luarun file.lua\n"
+        "  pyrun file.py\n"
+        "  gcl -engine project.gcdata [engine options]\n"
         "  gcl -build project.gcdata [-o dir]   (default: <project>/out)\n"
         "  gcl -new path [--lua] [--luaraylib] [--python] [--pyraylib]\n"
         "  gcl -pyhost <port>\n"
@@ -1054,6 +1150,29 @@ int main(int argc, char **argv) {
     }
 #endif
 
+    const char *program = program_basename(argc > 0 ? argv[0] : NULL);
+    if (strcmp(program, "run") == 0) {
+        if (argc < 2) {
+            fprintf(stderr, "usage: run file.gcsf [args...]\n");
+            return 2;
+        }
+        return run_gcl(argv[1], argc - 2, argv + 2);
+    }
+    if (strcmp(program, "luarun") == 0) {
+        if (argc < 2) {
+            fprintf(stderr, "usage: luarun file.lua\n");
+            return 2;
+        }
+        return run_lua(argv[1]);
+    }
+    if (strcmp(program, "pyrun") == 0) {
+        if (argc < 2) {
+            fprintf(stderr, "usage: pyrun file.py\n");
+            return 2;
+        }
+        return run_python(argv[1]);
+    }
+
     if (argc < 2) {
         /* A built project exe (a copy of gcl.exe): if there is a *.gcBundle next
            to it, run main.gcsf from the bundle — it does NOT start the IDE.
@@ -1072,6 +1191,14 @@ int main(int argc, char **argv) {
 
     if (strcmp(argv[1], "-ide") == 0) {
         return run_ide(argc > 2 ? argv[2] : NULL);
+    }
+    if (strcmp(argv[1], "-engine") == 0) {
+        if (argc < 3) {
+            fprintf(stderr,
+                    "usage: gcl -engine <project.gcdata> [engine options]\n");
+            return 2;
+        }
+        return run_engine(argc - 2, argv + 2);
     }
     if (strcmp(argv[1], "-run") == 0 && argc >= 3) {
         /* GCL script arguments: gcl -run file.gcsf a1 a2 → argc/argv a1,a2 */

@@ -137,12 +137,10 @@
 "    return v*(0.968/max(w, 0.0001));\n" \
 "}\n"
 
-/* gclFbmLod exists because gclFbm always samples five octaves. The inverse
-   projection (d.xz/d.y) grows without bound as a ray approaches the horizon,
-   so ONE PIXEL there covers an enormous area: point-sampling the high octaves
-   in that region is textbook spatial aliasing, and on screen it reads as
-   stripes running toward the horizon. There are no clouds past the horizon in
-   reality either — the world is round and the sky simply compresses.
+/* gclFbmLod exists because gclFbm always samples five octaves. Cloud rays
+   below are intersected with a curved atmospheric shell, so their texture
+   coordinates stay bounded at the horizon instead of mirroring or stretching.
+   The octave weights still fade with distance to suppress sampling aliasing.
 
    This is a mipmap in another form: `detail` scales the octave weights down
    with distance, so 1 keeps every octave and 0 keeps only the base. The result
@@ -195,47 +193,40 @@
 "    }\n" \
 "}\n"
 
-/* CARTOON CLOUD LAYER — hard-edged, flat coloured, deliberately un-soft.
+/* CLOUD LAYER PROJECTION.
 
-   Two things make it cartoon: the threshold is HARD (the smoothstep band is
-   very narrow, so there are no mid-tones), and the shade is laid down as its
-   own dark tone on the lower edge instead of being blended into the sky, so it
-   reads like a drawn line.
+   Rays intersect a cloud shell eight kilometres above a spherical world with
+   a 6400-kilometre radius. This models the real perspective effect: clouds
+   converge toward the horizon, but the intersection remains finite and never
+   folds back like a flat d.xz/d.y projection. Distance fades high-frequency
+   noise and then gently fades cloud coverage into atmospheric haze. */
+#define GCL_SKY_CLOUD_PROJECTION \
+"void gclCloudProjection(vec3 d, out vec2 p, out float dist, out float detail, out float reach)\n" \
+"{\n" \
+"    const float PLANET_RADIUS = 6400.0;\n" \
+"    const float CLOUD_HEIGHT = 8.0;\n" \
+"    float h = max(d.y, 0.0);\n" \
+"    float b = PLANET_RADIUS*h;\n" \
+"    float t = (2.0*PLANET_RADIUS*CLOUD_HEIGHT + CLOUD_HEIGHT*CLOUD_HEIGHT)/\n" \
+"              (sqrt(b*b + 2.0*PLANET_RADIUS*CLOUD_HEIGHT + CLOUD_HEIGHT*CLOUD_HEIGHT) + b);\n" \
+"    dist = t/CLOUD_HEIGHT;\n" \
+"    p = d.xz*dist;\n" \
+"    detail = 1.0 - smoothstep(6.0, 24.0, dist);\n" \
+"    reach = (1.0 - smoothstep(28.0, 42.0, dist))*smoothstep(0.01, 0.07, h);\n" \
+"}\n"
 
-   ITS COLOUR FOLLOWS DAY/NIGHT: it is not lit from the sun direction but from
-   the sun's ELEVATION (`day`), so the sun side and the cloud body share one
-   tone. Near white by day, dark blue-grey at night.
+/* CARTOON CLOUD LAYER — retained for the legacy skybox option.
 
-   FREQUENCY MATTERS: sampling the noise at p*0.16 reduced the ENTIRE sky to
-   one giant blob and no cloud was ever visible. 2.40 gives dozens of separate
-   clouds. The threshold (0.46) sits below the fbm mean (0.484) so the sky
-   stays cloudy.
-
-   FLOW: `skyParams.z` is the CLOUD CLOCK in seconds; the module advances it
-   every frame by CloudSpeed. Clouds drift even in the fixed presets (night,
-   day, ...) because this clock is kept SEPARATE from the sky clock. A near-zero
-   coefficient makes clouds drift ~0.02 cells per second — invisible. 0.35 at
-   CloudSpeed=1 drifts ~0.35 cells per second: a cloud crosses its own size in
-   about 3 s, which is the right speed.
-
-   THREE QUANTITIES vary with distance, and they are what makes the horizon
-   read as "real": `dist` is the inverse projection itself (because the world
-   is round, clouds COMPRESS toward the horizon as this grows); `detail` drops
-   the octave count with distance so nothing aliases; `reach` fades coverage
-   with distance so cloud ENDS just above the horizon. `detail` alone fixes the
-   stripes but still leaves a squeezed texture if cloud runs all the way to the
-   horizon; `reach` is what terminates it. Together: crisp and billowing
-   nearby, flattened and hazed far away. */
+   The Engine uses only the soft cloud layer; this option remains available to
+   scripts using the original skybox module. */
 #define GCL_SKY_CARTOON_CLOUD \
 "vec4 gclCartoonCloud(vec3 d, float day)\n" \
 "{\n" \
-"    float h = d.y;\n" \
-"    if (h <= 0.02) return vec4(0.0);\n" \
-"    vec2  q      = d.xz/max(h, 0.10)*2.40 + vec2(skyParams.z*0.35, skyParams.z*0.18);\n" \
-"    float dist   = length(d.xz)/max(h, 0.001);\n" \
-"    float detail = 1.0 - smoothstep(3.0, 11.0, dist);\n" \
-"    float reach  = 1.0 - smoothstep(10.0, 22.0, dist);\n" \
+"    vec2 p;\n" \
+"    float dist, detail, reach;\n" \
+"    gclCloudProjection(d, p, dist, detail, reach);\n" \
 "    if (reach <= 0.001) return vec4(0.0);\n" \
+"    vec2 q = p*2.40/(1.0 + dist*0.12) + vec2(skyParams.z*0.025, skyParams.z*0.012);\n" \
 "    float n  = gclFbmLod(q, detail);\n" \
 "    vec3  white = vec3(0.98, 0.99, 1.00);\n" \
 "    vec3  night = vec3(0.16, 0.19, 0.28);\n" \
@@ -258,9 +249,8 @@
    `dir` need not be normalised; it is normalised here so callers can pass a
    reflection vector directly.
 
-   The SOFT cloud layer repeats the inverse-projection limit used above. `layer`
-   does fade with d.y, but aliasing kicked in before that fade completed, so the
-   same dist/detail/reach treatment is applied. */
+   The soft cloud layer uses the same curved shell projection as the legacy
+   cartoon layer, with lower-frequency advection and softened coverage. */
 #define GCL_SKY_COLOR_FN \
 "vec3 gclSkyColor(vec3 dir)\n" \
 "{\n" \
@@ -304,11 +294,10 @@
 "    float layer = clamp(d.y*cloudParams.z, 0.0, 1.0);\n" \
 "    if (layer > 0.001 && cloudParams.w > 0.001)\n" \
 "    {\n" \
-"        vec2  p     = d.xz/max(d.y, 0.10);\n" \
-"        float dist  = length(d.xz)/max(d.y, 0.001);\n" \
-"        float det   = 1.0 - smoothstep(3.0, 11.0, dist);\n" \
-"        float reach = 1.0 - smoothstep(10.0, 22.0, dist);\n" \
-"        vec2  q     = p*2.00 + vec2(skyParams.z*0.50, skyParams.z*0.26);\n" \
+"        vec2 p;\n" \
+"        float dist, det, reach;\n" \
+"        gclCloudProjection(d, p, dist, det, reach);\n" \
+"        vec2 q = p*2.00/(1.0 + dist*0.12) + vec2(skyParams.z*0.025, skyParams.z*0.012);\n" \
 "        float n     = gclFbmLod(q*1.5, det);\n" \
 "        float cl    = smoothstep(cloudParams.x,\n" \
 "                                 cloudParams.x + max(cloudParams.y, 0.01), n);\n" \
@@ -329,6 +318,7 @@
 #define GCL_SKY_FULL \
 GCL_SKY_UNIFORMS \
 GCL_SKY_NOISE \
+GCL_SKY_CLOUD_PROJECTION \
 GCL_SKY_STARS \
 GCL_SKY_CARTOON_CLOUD \
 GCL_SKY_COLOR_FN

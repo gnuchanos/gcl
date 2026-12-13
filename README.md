@@ -301,16 +301,15 @@ perspective and slide around as you turn.
 ```
 #native <RaylibRender>
 
-RaylibRender.FullScreenRenderResolution(320, 240);
+RaylibRender.FullScreenRenderResolution(320, 180);
 ```
 
-The scene is drawn at 320×240 and stretched to the screen. The expensive part
-(terrain, lighting, water, shading) runs at about a quarter of the pixels, and
-printing it to the screen is one texture draw. **The aspect ratio is not
-preserved**: 320×240 (4:3) stretched to a 16:9 laptop makes circles into
-ellipses. That is a deliberate choice. If you want no distortion, pick an
-internal resolution with the screen's aspect — for 16:9 use 480×270 or 384×216,
-not 320×240.
+The scene is drawn at 320×180 and stretched to fill the existing game window.
+`InitWindow` controls the window size; this call controls only the internal
+render target, so the two resolutions can differ. Match their aspect ratios to
+avoid distorting the view. The expensive part (terrain, lighting, water,
+shading) still runs at the internal resolution, and compositing is one texture
+draw.
 
 ---
 
@@ -581,9 +580,45 @@ gcl -ide [file]                 open the IDE (the default with no arguments)
 gcl -run file.gcsf [args...]    run a script; extra args land in main(argc, argv)
 gcl -luarun file.lua            run a Lua script
 gcl -pyrun  file.py             run a Python script
+gcl -engine project.gcdata      open the standalone GCL game engine
+run file.gcsf [args...]         same as gcl -run
+luarun file.lua                 same as gcl -luarun
+pyrun file.py                   same as gcl -pyrun
 gcl -build project.gcdata [-o dir]   build a project into an executable
 gcl -new path [--lua] [--luarun] [--python] [--pyraylib]   scaffold a project
 ```
+
+The standalone `run`, `luarun` and `pyrun` commands are installed alongside
+`gcl` by `python3 src/makefile.py install`. If a different command already
+occupies one of those names in the install directory, installation stops rather
+than replacing it.
+
+In the engine, orbit with the middle mouse button, pan with Shift+middle
+mouse, and zoom with the wheel. Press `P` to create or move the FPS start marker
+to the editor camera focus and save it to `project.gcdata`. Press `F5` to
+playtest from that marker; when no marker exists, playtest starts at the scene
+focus. Use WASD to move, Shift to run, and the mouse to look around. Press `F5`
+to return to editing; Escape closes the engine. This initial playtest has no
+collision, gravity, or jumping yet.
+
+The resizable engine window uses GNU FreeMono with a default UI size of 28 and
+the Purple theme.
+The top toolbar's **Settings** button opens the Inspector's Settings tab; font
+size, theme, game-window size, and render size are configurable there. The
+Scene Tree has
+separate `3D` and `2D` views. The 2D view previews a centered,
+resolution-aware canvas with the scene rendered from the FPS start marker's
+head/camera angle (or the editor view when no marker exists), so UI placement
+can be judged against the gameplay view. 2D UI node placement is not
+implemented yet.
+In the 3D view, select a node to edit its Transform; changes are saved to the
+project. The Inspector's Signals tab is a placeholder (there is no signal
+runtime yet).
+
+Settings persist with the project: UI font size, Dark/Purple/Orange/Blue
+theme, game-window dimensions, and render dimensions. Render size controls the 2D
+canvas and playtest render target; game-window size controls the playtest
+window. Viewport grid visibility and orbit sensitivity remain session-only.
 
 Without `-debug` the runtime stays quiet — errors still go to stderr, the trace
 output does not. If the executable finds a `.gcBundle` next to itself (the
@@ -953,7 +988,7 @@ cd src
 python3 makefile.py            # deps + build + headless tests
 python3 makefile.py raylib     # deps + build + the window/module tests (needs a display)
 python3 makefile.py all        # both
-python3 makefile.py install    # build and install so `gcl` is on PATH
+python3 makefile.py install    # build and install gcl and the run/lua/python aliases
 ```
 
 It fetches Lua, a standalone CPython build and Raylib from source, compiles the

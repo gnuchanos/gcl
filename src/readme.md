@@ -13,6 +13,50 @@ the overflow behaviour stops being surprising.
 
 Source files use the `.gcsf` extension.
 
+## ECS scene data
+
+New projects initialize an `ecs` object in `project.gcdata`. It is versioned
+JSON data, separate from GCL source, so the editor can update entity/component
+values without rewriting game code:
+
+```json
+{
+  "ecs": {
+    "schema_version": 1,
+    "entities": [
+      {
+        "id": "crate-01",
+        "components": {
+          "transform": {
+            "position": [0, 0, 0],
+            "rotation_degrees": [0, 0, 0],
+            "scale": [1, 1, 1]
+          },
+          "static_model": { "asset": "assets/crate.obj" }
+        }
+      }
+    ]
+  }
+}
+```
+
+The first runtime foundation is a generational entity handle and a packed
+transform component store. The scene backend can now load/save ECS data in
+`project.gcdata`, preserving unrelated project fields. A separate preview
+process can render static models. The scene API also supports entity
+create/delete and Transform/model-reference changes. The IDE can start and
+stop the separate preview process, but live scene editing/IPC is not connected
+yet. The FPS demo remains until the new path replaces it. See the [IDE 3D
+backend roadmap](./ide/3d_backend_roadmap.md) for planned scene, renderer,
+worker-thread, and optimization milestones.
+
+A separate preview executable is built at
+`_temp/language-build/<platform>/gcl-engine[.exe]`. Run
+`_temp/language-build/<platform>/gcl-engine project.gcdata` to open a scene.
+Static OBJ and glTF model loading uses the bundled Raylib loader; live scene
+editing/IPC is not connected yet. The same preview is also available from the
+terminal with `gcl -engine project.gcdata`.
+
 ---
 
 ## Running it
@@ -57,10 +101,17 @@ gcl -ide [file]
 gcl -debug -run file.gcsf
 gcl -luarun file.lua
 gcl -pyrun file.py
+gcl -engine project.gcdata
+run file.gcsf [args...]
+luarun file.lua
+pyrun file.py
 gcl -build project.gcdata [-o dir]
 gcl -new path [--lua] [--luaraylib] [--python] [--pyraylib]
 gcl -pyhost <port>
 ```
+
+The standalone aliases are created by the Linux installer. They invoke the
+same GCL, Lua and Python run paths as their `gcl`-prefixed equivalents.
 
 With no arguments it opens the IDE. Unless the executable finds a `.gcBundle` sitting next
 to itself — that is a project produced by `-build`, and in that case it runs the
@@ -1766,6 +1817,7 @@ through a small shared store file, `gcl_shared.state`, written under the project
 `SendValue` writes into it and `GetValue` reads back. Note that `GetValue` returns a
 `double`, so only numeric values round-trip cleanly; a string value is parsed with `atof` on
 the way back.
+On POSIX, the store is created with user-only permissions and symbolic-link paths are refused.
 
 There is a real-time sharing pattern used in the Lua-vs-Python pong demo — call `SendValue`
 inside your game loop and the other side reads it out every frame. That demo lives in

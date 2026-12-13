@@ -73,13 +73,93 @@ struct GclIdeProcess {
     FILE *logf;              /* project.gclog — çıktı buraya da yazılır (NULL = log yok) */
 };
 
+static void proc_start_failed(Editor *ed, FILE *logf, const char *message) {
+    if (logf) fclose(logf);
+    if (!ed) return;
+    snprintf(ed->output, sizeof(ed->output), "Error: %s\n",
+             message ? message : "could not start process");
+    ed->output_len = strlen(ed->output);
+    ed->output_visible = 1;
+    ed->running = 0;
+    snprintf(ed->status_msg, sizeof(ed->status_msg), "Process failed to start");
+    ed->status_msg_time = GetTime();
+}
+
+#ifdef _WIN32
+static int append_command_char(char *output, size_t capacity, size_t *length,
+                               char value) {
+    if (*length >= capacity - 1) return 0;
+    output[(*length)++] = value;
+    output[*length] = '\0';
+    return 1;
+}
+
+static int append_command_repeat(char *output, size_t capacity,
+                                 size_t *length, char value, size_t count) {
+    if (count > capacity - *length - 1) return 0;
+    memset(output + *length, value, count);
+    *length += count;
+    output[*length] = '\0';
+    return 1;
+}
+
+static int append_windows_argument(char *output, size_t capacity,
+                                   size_t *length, const char *argument) {
+    const char *cursor = argument;
+    size_t trailing_backslashes = 0;
+    if (!append_command_char(output, capacity, length, '"')) return 0;
+    while (*cursor) {
+        size_t backslashes = 0;
+        while (*cursor == '\\') {
+            backslashes++;
+            cursor++;
+        }
+        if (!*cursor) {
+            trailing_backslashes = backslashes;
+            break;
+        }
+        if (*cursor == '"') {
+            if (backslashes > (SIZE_MAX - 1) / 2 ||
+                !append_command_repeat(output, capacity, length, '\\',
+                                       backslashes * 2 + 1) ||
+                !append_command_char(output, capacity, length, '"'))
+                return 0;
+            cursor++;
+        } else {
+            if (!append_command_repeat(output, capacity, length, '\\',
+                                       backslashes))
+                return 0;
+            if (*cursor &&
+                !append_command_char(output, capacity, length, *cursor++))
+                return 0;
+        }
+    }
+    return trailing_backslashes <= (SIZE_MAX / 2) &&
+        append_command_repeat(output, capacity, length, '\\',
+                              trailing_backslashes * 2) &&
+        append_command_char(output, capacity, length, '"');
+}
+
+static int build_windows_command_line(const char *const argv[],
+                                     char *output, size_t capacity) {
+    size_t i;
+    size_t length = 0;
+    output[0] = '\0';
+    for (i = 0; argv[i]; ++i) {
+        if ((i && !append_command_char(output, capacity, &length, ' ')) ||
+            !append_windows_argument(output, capacity, &length, argv[i]))
+            return 0;
+    }
+    return i > 0;
+}
+#endif
+
 /* Mevcut child'ı temizle (yeni başlatmadan önce). */
 void gcl_ide_proc_kill(Editor *ed) {
     if (!ed->run_proc) return;
     GclIdeProcess *p = ed->run_proc;
 #ifdef _WIN32
-    /* Job Object önce: içindeki TÜM süreçleri (cmd.exe + başlattığı gcl.exe) tek seferde öldür.
-       Böylece "IDE kapanınca proje penceresi açık kalıyor" sorunu çözülür. */
+    /* Job Object closes the launched process tree when the IDE stops it. */
     if (p->hJob) {
         TerminateJobObject(p->hJob, 1);
         CloseHandle(p->hJob);
@@ -112,21 +192,31 @@ void gcl_ide_proc_kill(Editor *ed) {
     ed->running = 0;
 }
 
-/* Asenkron süreç başlat. label: başlatılan komut (output'a "> cmd" yazılır).
-   logf: project.gclog — süreç çıktısı buraya da yazılır (NULL = log yok). */
-void gcl_ide_proc_start(Editor *ed, const char *cmd, const char *label, FILE *logf) {
-    if (!ed || !cmd) return;
+static void gcl_ide_proc_start_internal(Editor *ed, const char *cmd,
+                                        const char *const argv[],
+                                        const char *label, FILE *logf) {
+    if (!ed || (!cmd && !argv)) {
+        if (logf) fclose(logf);
+        return;
+    }
+    if (argv && (!argv[0] || !argv[0][0])) {
+        proc_start_failed(ed, logf, "process argument vector has no executable");
+        return;
+    }
     /* Önce eski süreç varsa sonlandır */
     gcl_ide_proc_kill(ed);
 
     GclIdeProcess *p = (GclIdeProcess *)calloc(1, sizeof(GclIdeProcess));
-    if (!p) return;
+    if (!p) {
+        proc_start_failed(ed, logf, "out of memory while starting process");
+        return;
+    }
     p->active = 1;
     p->out_len = 0;
     p->started_at = GetTime();
     p->logf = logf;
     if (label) snprintf(p->label, sizeof(p->label), "%s", label);
-    else snprintf(p->label, sizeof(p->label), "%s", cmd);
+    else snprintf(p->label, sizeof(p->label), "%s", cmd ? cmd : argv[0]);
 
 #ifdef _WIN32
     p->hProc = NULL;
@@ -134,19 +224,29 @@ void gcl_ide_proc_start(Editor *ed, const char *cmd, const char *label, FILE *lo
     p->hWrite = NULL;
     p->hJob = NULL;
 
+    char cmdline[8192];
+    if (argv) {
+        if (!build_windows_command_line(argv, cmdline, sizeof(cmdline))) {
+            free(p);
+            proc_start_failed(ed, logf, "process command line is too long");
+            return;
+        }
+    } else {
+        snprintf(cmdline, sizeof(cmdline), "%s", cmd);
+    }
+
     SECURITY_ATTRIBUTES sa;
     sa.nLength = sizeof(sa);
     sa.bInheritHandle = TRUE;
     sa.lpSecurityDescriptor = NULL;
     if (!CreatePipe(&p->hRead, &p->hWrite, &sa, 0)) {
+        if (p->hRead) CloseHandle(p->hRead);
+        if (p->hWrite) CloseHandle(p->hWrite);
         free(p);
+        proc_start_failed(ed, logf, "could not create process output pipe");
         return;
     }
     SetHandleInformation(p->hRead, HANDLE_FLAG_INHERIT, 0);
-
-    /* CreateProcess ilk argümanı executable — komut satırı olarak ver. */
-    char cmdline[8192];
-    snprintf(cmdline, sizeof(cmdline), "%s", cmd);
 
     STARTUPINFOA si;
     PROCESS_INFORMATION pi;
@@ -157,15 +257,18 @@ void gcl_ide_proc_start(Editor *ed, const char *cmd, const char *label, FILE *lo
     si.hStdOutput = p->hWrite;
     si.dwFlags = STARTF_USESTDHANDLES;
 
-    BOOL ok = CreateProcessA(NULL, cmdline, NULL, NULL, TRUE,
+    BOOL ok = CreateProcessA(argv ? argv[0] : NULL, cmdline, NULL, NULL, TRUE,
                              CREATE_NO_WINDOW, NULL, NULL, &si, &pi);
     if (!ok) {
+        DWORD error_code = GetLastError();
         CloseHandle(p->hRead);
         CloseHandle(p->hWrite);
         free(p);
-        snprintf(ed->output, sizeof(ed->output), "Error: could not start process %s\n", label ? label : cmd);
-        ed->output_len = strlen(ed->output);
-        ed->output_visible = 1;
+        char message[256];
+        snprintf(message, sizeof(message),
+                 "could not start process (Windows error %lu)",
+                 (unsigned long)error_code);
+        proc_start_failed(ed, logf, message);
         return;
     }
     CloseHandle(p->hWrite);
@@ -187,14 +290,23 @@ void gcl_ide_proc_start(Editor *ed, const char *cmd, const char *label, FILE *lo
 #else
     int fd[2];
     if (pipe(fd) != 0) {
+        char message[256];
+        snprintf(message, sizeof(message), "could not create process pipe: %s",
+                 strerror(errno));
         free(p);
+        proc_start_failed(ed, logf, message);
         return;
     }
     pid_t pid = fork();
     if (pid < 0) {
+        int error_code = errno;
         close(fd[0]);
         close(fd[1]);
         free(p);
+        char message[256];
+        snprintf(message, sizeof(message), "could not fork process: %s",
+                 strerror(error_code));
+        proc_start_failed(ed, logf, message);
         return;
     }
     if (pid == 0) {
@@ -203,6 +315,12 @@ void gcl_ide_proc_start(Editor *ed, const char *cmd, const char *label, FILE *lo
         dup2(fd[1], STDOUT_FILENO);
         dup2(fd[1], STDERR_FILENO);
         close(fd[1]);
+        if (argv) {
+            execv(argv[0], (char *const *)argv);
+            static const char failure[] = "gcl IDE: could not execute child process\n";
+            (void)write(STDERR_FILENO, failure, sizeof(failure) - 1);
+            _exit(127);
+        }
         execl("/bin/sh", "sh", "-c", cmd, (char *)NULL);
         _exit(127);
     }
@@ -211,7 +329,18 @@ void gcl_ide_proc_start(Editor *ed, const char *cmd, const char *label, FILE *lo
     p->pipe_fd[0] = fd[0];
     p->pipe_fd[1] = -1;
     int flags = fcntl(fd[0], F_GETFL, 0);
-    fcntl(fd[0], F_SETFL, flags | O_NONBLOCK);
+    if (flags < 0 || fcntl(fd[0], F_SETFL, flags | O_NONBLOCK) < 0) {
+        int error_code = errno;
+        p->active = 1;
+        ed->run_proc = p;
+        gcl_ide_proc_kill(ed);
+        char message[256];
+        snprintf(message, sizeof(message),
+                 "could not configure process output pipe: %s",
+                 strerror(error_code));
+        proc_start_failed(ed, NULL, message);
+        return;
+    }
 #endif
 
     ed->run_proc = p;
@@ -223,13 +352,28 @@ void gcl_ide_proc_start(Editor *ed, const char *cmd, const char *label, FILE *lo
     ed->status_msg[0] = '\0';
     ed->status_msg_time = 0;
     char hdr[512];
-    snprintf(hdr, sizeof(hdr), "> %s\n", label ? label : cmd);
+    snprintf(hdr, sizeof(hdr), "> %s\n",
+             label ? label : (cmd ? cmd : argv[0]));
     size_t hl = strlen(hdr);
     if (hl < sizeof(ed->output) - 1) {
         memcpy(ed->output, hdr, hl);
         ed->output_len = hl;
         ed->output[hl] = '\0';
     }
+}
+
+/* Start a child directly without a shell. argv is NULL-terminated and argv[0]
+   is the executable path. */
+void gcl_ide_proc_start_argv(Editor *ed, const char *const argv[],
+                             const char *label, FILE *logf) {
+    gcl_ide_proc_start_internal(ed, NULL, argv, label, logf);
+}
+
+/* Asenkron süreç başlat. label: başlatılan komut (output'a "> cmd" yazılır).
+   logf: project.gclog — süreç çıktısı buraya da yazılır (NULL = log yok). */
+void gcl_ide_proc_start(Editor *ed, const char *cmd, const char *label,
+                        FILE *logf) {
+    gcl_ide_proc_start_internal(ed, cmd, NULL, label, logf);
 }
 
     /* Her frame'de pipe'dan okunabilir veriyi topla; süreç bittiyse temizle. */

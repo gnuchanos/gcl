@@ -70,6 +70,11 @@
 #define WATER_U_WAVE      "waterWave"
 #define WATER_U_SURF      "waterSurface"
 #define WATER_U_FOAM      "waterFoam"
+#define WATER_U_ENVIRONMENT "waterEnvironmentMap"
+#define WATER_U_HAS_ENVIRONMENT "waterHasEnvironment"
+#define WATER_U_ENVIRONMENT_HDR "waterEnvironmentHDR"
+#define WATER_U_EXPOSURE "waterEnvironmentExposure"
+#define WATER_U_TONE_MAPPING "waterEnvironmentToneMapping"
 
 /* SIS. Su kendi GLSL programini kullandigi icin RaylibFOG'un yazdigi
    `fogColor` / `fogParams` / `fogShape` ona HIC ULASMAZ: fog modulu
@@ -274,6 +279,11 @@ WATER_WAVE_FN \
 "uniform vec4 waterWave;\n" \
 "uniform vec4 waterSurface;\n" \
 "uniform vec4 waterFoam;\n" \
+"uniform sampler2D waterEnvironmentMap;\n" \
+"uniform int waterHasEnvironment;\n" \
+"uniform int waterEnvironmentHDR;\n" \
+"uniform float waterEnvironmentExposure;\n" \
+"uniform int waterEnvironmentToneMapping;\n" \
 "uniform vec3 waterFogColor;\n" \
 "uniform vec4 waterFogParams;\n" \
 "uniform vec4 waterFogShape;\n" \
@@ -335,6 +345,15 @@ WATER_FOG_FN \
 "    fresnel  = clamp(fresnel, 0.0, 0.82);\n" \
 "    vec3  rdir = reflect(-v, n);\n" \
 "    vec3  sky  = gclSkyColor(vec3(rdir.x, max(rdir.y, 0.001), rdir.z));\n" \
+"    if (waterHasEnvironment != 0) {\n" \
+"        vec2 envUv = vec2(atan(rdir.x, -rdir.z)*0.15915494 + 0.5,\n" \
+"                          0.5 - asin(clamp(rdir.y, -1.0, 1.0))*0.31830989);\n" \
+"        sky = texture2D(waterEnvironmentMap, envUv).rgb*waterEnvironmentExposure;\n" \
+"        if (waterEnvironmentHDR != 0) {\n" \
+"            if (waterEnvironmentToneMapping == 0) sky = sky/(vec3(1.0) + sky);\n" \
+"            else sky = clamp((sky*(2.51*sky + 0.03))/(sky*(2.43*sky + 0.59) + 0.14), 0.0, 1.0);\n" \
+"        }\n" \
+"    }\n" \
 "    vec3  sun  = normalize(sunDir);\n" \
 "    float spec = pow(max(dot(rdir, sun), 0.0), 180.0);\n" \
 "    sky += sunColor*spec*0.30;\n" \

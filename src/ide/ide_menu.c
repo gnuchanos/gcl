@@ -17,13 +17,15 @@ const char *g_menu_titles[] = { "File", "View", "Project", "Help", NULL };
 const char *g_menu_items[4][8] = {
     { "Open File...", "Open Directory...", "Save", "Save As...", "Run", NULL },
     { "Toggle Explorer", "Output", "Split On", "Settings...", "About", NULL },
-    { "New Project...", "Open Project...", "Run Project", "Build Project...", NULL },
+    { "New Project...", "Open Project...", "Connect Engine", "Run Project",
+      "Build Project...", "Stop Process", NULL },
     { "Keyboard Shortcuts", NULL }
 };
 MenuAction g_menu_actions[4][8] = {
     { MACT_OPEN_FILE, MACT_OPEN_DIRECTORY, MACT_SAVE, MACT_SAVE_AS, MACT_RUN },
     { MACT_TOGGLE_EXPLORER, MACT_TOGGLE_OUTPUT, MACT_TOGGLE_SPLIT_VIEW, MACT_SETTINGS, MACT_ABOUT },
-    { MACT_NEW_PROJECT, MACT_OPEN_PROJECT, MACT_RUN_PROJECT, MACT_BUILD_PROJECT },
+    { MACT_NEW_PROJECT, MACT_OPEN_PROJECT, MACT_PREVIEW_PROJECT,
+      MACT_RUN_PROJECT, MACT_BUILD_PROJECT, MACT_STOP_PROCESS },
     { MACT_HELP }
 };
 
@@ -187,10 +189,15 @@ void menu_action_run(Editor *ed, MenuAction a) {
                     copy_fixed(ed->cwd, sizeof(ed->cwd), parent);
                     ed->expanded_count = 0;
                     tree_rescan(ed);
+                    if (editor_project_is_engine(ed))
+                        editor_preview_project(ed);
                 }
                 free(p);
             }
         } break;
+        case MACT_PREVIEW_PROJECT:
+            editor_preview_project(ed);
+            break;
         case MACT_RUN_PROJECT:
             if (ed->current_project[0]) editor_run_project(ed);
             else {
@@ -207,6 +214,17 @@ void menu_action_run(Editor *ed, MenuAction a) {
                          "No project opened. Open a project (project.gcdata) first.");
                 ed->warning_open = 1;
             }
+            break;
+        case MACT_STOP_PROCESS:
+            if (ed->run_proc) {
+                gcl_ide_proc_kill(ed);
+                snprintf(ed->status_msg, sizeof(ed->status_msg),
+                         "Process stopped");
+            } else {
+                snprintf(ed->status_msg, sizeof(ed->status_msg),
+                         "No process is running");
+            }
+            ed->status_msg_time = GetTime();
             break;
         case MACT_HELP: ed->help_open = 1; break;
         default: break;

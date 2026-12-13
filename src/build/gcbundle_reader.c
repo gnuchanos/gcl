@@ -15,9 +15,12 @@
 
 #ifdef _WIN32
 #include <direct.h>  /* _mkdir */
+#include <windows.h>
 #else
+#include <fcntl.h>
 #include <sys/stat.h> /* mkdir */
 #include <sys/types.h>
+#include <unistd.h>
 #endif
 
 struct GcbBundle {
@@ -60,14 +63,35 @@ static long long gcb_file_size(FILE *f) {
 #endif
 }
 
-/* out_dir + in-bundle rel path → full path for writing (native separator on Windows). */
-static void build_out_path(char *out, size_t outsz, const char *out_dir, const char *rel) {
 #ifdef _WIN32
+/* out_dir + in-bundle rel path → full path for writing (native separator). */
+static void build_out_path(char *out, size_t outsz, const char *out_dir, const char *rel) {
     snprintf(out, outsz, "%s\\%s", out_dir, rel ? rel : "");
     for (char *p = out; *p; p++) if (*p == '/') *p = '\\';
-#else
-    snprintf(out, outsz, "%s/%s", out_dir, rel ? rel : "");
+}
 #endif
+
+/* Bundle paths are archive-relative, portable '/'-separated paths. Reject
+   paths that could escape the extraction root on either Windows or POSIX. */
+static int valid_entry_path(const GcbEntryHeader *entry) {
+    const char *path = entry->path;
+    if (!path[0]) return entry->type == GCB_ENTRY_DIR;
+
+    const char *component = path;
+    for (const char *p = path;; p++) {
+        if (*p == '\\' || *p == ':') return 0;
+        if (*p != '/' && *p != '\0') continue;
+
+        size_t len = (size_t)(p - component);
+        if (len == 0 ||
+            (len == 1 && component[0] == '.') ||
+            (len == 2 && component[0] == '.' && component[1] == '.') ||
+            component[len - 1] == '.' || component[len - 1] == ' ')
+            return 0;
+        if (*p == '\0') break;
+        component = p + 1;
+    }
+    return 1;
 }
 
 static int validate(GcbBundle *b) {
@@ -86,9 +110,13 @@ static int validate(GcbBundle *b) {
         return -1;
     }
 
+    const char *name_end = (const char *)memchr(h->name, '\0', sizeof(h->name));
+    if (!name_end) {
+        gcb_set_error("GCB: package name not terminated");
+        return -1;
+    }
     b->header = *h;
-    snprintf(b->name, sizeof(b->name), "%s", h->name);
-    b->name[GCB_NAME_MAX - 1] = '\0';
+    memcpy(b->name, h->name, (size_t)(name_end - h->name) + 1);
 
     if (h->entry_count > 65536) {
         gcb_set_error("GCB: too many entries");
@@ -99,7 +127,8 @@ static int validate(GcbBundle *b) {
 
     /* RD-3a: the entry table must start AFTER the header and stay within the file. */
     if ((size_t)h->entry_offset < sizeof(GcbHeader) ||
-        (size_t)h->entry_offset + table_bytes > b->size) {
+        (size_t)h->entry_offset > b->size ||
+        table_bytes > b->size - (size_t)h->entry_offset) {
         gcb_set_error("GCB: entry table out of bounds");
         return -1;
     }
@@ -128,6 +157,19 @@ static int validate(GcbBundle *b) {
             b->entries[i].type != GCB_ENTRY_DIR) {
             b->valid = 0;
             gcb_set_error("GCB: bad entry type");
+            return -1;
+        }
+        if (!valid_entry_path(&b->entries[i])) {
+            b->valid = 0;
+            gcb_set_error("GCB: unsafe entry path");
+            return -1;
+        }
+        if (b->entries[i].type == GCB_ENTRY_FILE &&
+            ((size_t)b->entries[i].offset < (size_t)h->blob_offset ||
+             (size_t)b->entries[i].offset > b->size ||
+             (size_t)b->entries[i].size > b->size - (size_t)b->entries[i].offset)) {
+            b->valid = 0;
+            gcb_set_error("GCB: entry data out of bounds");
             return -1;
         }
     }
@@ -231,7 +273,11 @@ const void *gcb_read_path(const GcbBundle *b, const char *path, uint32_t *size) 
     const GcbEntryHeader *e = find_entry(b, path);
     if (!e) { gcb_set_error("GCB: path not found"); return NULL; }
     /* prevent uint32 overflow: do the arithmetic through size_t (64-bit) */
-    if ((size_t)e->offset + (size_t)e->size > b->size) { gcb_set_error("GCB: entry out of bounds"); return NULL; }
+    if ((size_t)e->offset > b->size ||
+        (size_t)e->size > b->size - (size_t)e->offset) {
+        gcb_set_error("GCB: entry out of bounds");
+        return NULL;
+    }
     if (size) *size = e->size;
     return b->data + e->offset;
 }
@@ -302,6 +348,210 @@ static int mkdir_p(const char *path) {
     return rc;
 }
 
+#ifndef _WIN32
+static int open_child_dir(int parent_fd, const char *name) {
+    int flags = O_RDONLY | O_DIRECTORY;
+#ifdef O_CLOEXEC
+    flags |= O_CLOEXEC;
+#endif
+#ifdef O_NOFOLLOW
+    flags |= O_NOFOLLOW;
+#endif
+    int fd = openat(parent_fd, name, flags);
+    if (fd >= 0 || errno != ENOENT) return fd;
+    if (mkdirat(parent_fd, name, 0755) != 0 && errno != EEXIST) return -1;
+    return openat(parent_fd, name, flags);
+}
+
+static int open_dir_chain(int root_fd, const char *path) {
+    int fd = dup(root_fd);
+    if (fd < 0 || !path || !path[0]) return fd;
+
+    char copy[GCB_PATH_MAX];
+    snprintf(copy, sizeof(copy), "%s", path);
+    char *save = NULL;
+    for (char *part = strtok_r(copy, "/", &save); part;
+         part = strtok_r(NULL, "/", &save)) {
+        int next = open_child_dir(fd, part);
+        close(fd);
+        if (next < 0) return -1;
+        fd = next;
+    }
+    return fd;
+}
+
+static int extract_directory(int root_fd, const char *path) {
+    int fd = open_dir_chain(root_fd, path);
+    if (fd < 0) return -1;
+    close(fd);
+    return 0;
+}
+
+static int extract_file(int root_fd, const char *path,
+                        const unsigned char *data, size_t size) {
+    char copy[GCB_PATH_MAX];
+    char leaf[GCB_PATH_MAX];
+    snprintf(copy, sizeof(copy), "%s", path);
+    char *slash = strrchr(copy, '/');
+    if (slash) {
+        *slash = '\0';
+        snprintf(leaf, sizeof(leaf), "%s", slash + 1);
+    } else {
+        snprintf(leaf, sizeof(leaf), "%s", copy);
+        copy[0] = '\0';
+    }
+
+    int parent_fd = open_dir_chain(root_fd, copy);
+    if (parent_fd < 0) return -1;
+
+    struct stat existing;
+    mode_t existing_mode = 0;
+    int preserve_mode = 0;
+    if (fstatat(parent_fd, leaf, &existing, AT_SYMLINK_NOFOLLOW) == 0) {
+        if (!S_ISREG(existing.st_mode)) {
+            close(parent_fd);
+            return -1;
+        }
+        existing_mode = existing.st_mode & 0777;
+        preserve_mode = 1;
+    } else if (errno != ENOENT) {
+        close(parent_fd);
+        return -1;
+    }
+
+    int flags = O_WRONLY | O_CREAT | O_EXCL;
+#ifdef O_CLOEXEC
+    flags |= O_CLOEXEC;
+#endif
+#ifdef O_NOFOLLOW
+    flags |= O_NOFOLLOW;
+#endif
+    char temporary[GCB_PATH_MAX];
+    int fd = -1;
+    for (unsigned int attempt = 0; attempt < 100; attempt++) {
+        snprintf(temporary, sizeof(temporary), ".gcb_extract_%ld_%u",
+                 (long)getpid(), attempt);
+        fd = openat(parent_fd, temporary, flags, 0666);
+        if (fd >= 0 || errno != EEXIST) break;
+    }
+    if (fd < 0) {
+        close(parent_fd);
+        return -1;
+    }
+
+    int failed = preserve_mode && fchmod(fd, existing_mode) != 0;
+    size_t written = 0;
+    while (!failed && written < size) {
+        ssize_t n = write(fd, data + written, size - written);
+        if (n < 0 && errno == EINTR) continue;
+        if (n <= 0) { failed = 1; break; }
+        written += (size_t)n;
+    }
+    if (close(fd) != 0) failed = 1;
+    if (!failed && renameat(parent_fd, temporary, parent_fd, leaf) != 0)
+        failed = 1;
+    if (failed) unlinkat(parent_fd, temporary, 0);
+    close(parent_fd);
+    return failed ? -1 : 0;
+}
+#else
+static int append_windows_component(char *path, size_t cap, const char *part) {
+    size_t len = strlen(path);
+    if (len >= cap) return -1;
+    int separator = len > 0 && path[len - 1] != '\\' && path[len - 1] != '/';
+    int n = snprintf(path + len, cap - len, "%s%s",
+                     separator ? "\\" : "", part);
+    return n < 0 || (size_t)n >= cap - len ? -1 : 0;
+}
+
+static int ensure_windows_directory(const char *path) {
+    DWORD attrs = GetFileAttributesA(path);
+    if (attrs == INVALID_FILE_ATTRIBUTES) {
+        DWORD error = GetLastError();
+        if (error != ERROR_FILE_NOT_FOUND && error != ERROR_PATH_NOT_FOUND)
+            return -1;
+        if (!CreateDirectoryA(path, NULL) && GetLastError() != ERROR_ALREADY_EXISTS)
+            return -1;
+        attrs = GetFileAttributesA(path);
+    }
+    if (attrs == INVALID_FILE_ATTRIBUTES ||
+        (attrs & FILE_ATTRIBUTE_REPARSE_POINT) ||
+        !(attrs & FILE_ATTRIBUTE_DIRECTORY))
+        return -1;
+    return 0;
+}
+
+static int ensure_windows_dirs(const char *root, const char *relative) {
+    char full[8192];
+    int root_len = snprintf(full, sizeof(full), "%s", root);
+    if (root_len < 0 || (size_t)root_len >= sizeof(full)) return -1;
+    if (!relative || !relative[0]) return 0;
+
+    char copy[GCB_PATH_MAX];
+    snprintf(copy, sizeof(copy), "%s", relative);
+    char *save = NULL;
+    for (char *part = strtok_s(copy, "/", &save); part;
+         part = strtok_s(NULL, "/", &save)) {
+        if (append_windows_component(full, sizeof(full), part) != 0 ||
+            ensure_windows_directory(full) != 0)
+            return -1;
+    }
+    return 0;
+}
+
+static int extract_directory(const char *root, const char *path) {
+    return ensure_windows_dirs(root, path);
+}
+
+static int extract_file(const char *root, const char *path,
+                        const unsigned char *data, size_t size) {
+    char parent[GCB_PATH_MAX];
+    snprintf(parent, sizeof(parent), "%s", path);
+    char *slash = strrchr(parent, '/');
+    if (slash) *slash = '\0';
+    if (ensure_windows_dirs(root, slash ? parent : "") != 0) return -1;
+
+    size_t need = strlen(root) + strlen(path) + 2;
+    if (need > 8192) return -1;
+    char full[8192];
+    build_out_path(full, sizeof(full), root, path);
+
+    HANDLE file = CreateFileA(full, GENERIC_WRITE,
+        FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE, NULL,
+        OPEN_EXISTING, FILE_ATTRIBUTE_NORMAL | FILE_FLAG_OPEN_REPARSE_POINT, NULL);
+    if (file == INVALID_HANDLE_VALUE &&
+        (GetLastError() == ERROR_FILE_NOT_FOUND || GetLastError() == ERROR_PATH_NOT_FOUND)) {
+        file = CreateFileA(full, GENERIC_WRITE,
+            FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE, NULL,
+            CREATE_NEW, FILE_ATTRIBUTE_NORMAL | FILE_FLAG_OPEN_REPARSE_POINT, NULL);
+    }
+    if (file == INVALID_HANDLE_VALUE) return -1;
+
+    BY_HANDLE_FILE_INFORMATION info;
+    int failed = !GetFileInformationByHandle(file, &info) ||
+        (info.dwFileAttributes & (FILE_ATTRIBUTE_REPARSE_POINT | FILE_ATTRIBUTE_DIRECTORY)) ||
+        info.nNumberOfLinks > 1;
+    if (!failed) {
+        LARGE_INTEGER start;
+        start.QuadPart = 0;
+        failed = !SetFilePointerEx(file, start, NULL, FILE_BEGIN) || !SetEndOfFile(file);
+    }
+    size_t written = 0;
+    while (!failed && written < size) {
+        DWORD chunk = (DWORD)((size - written) > UINT32_MAX
+            ? UINT32_MAX : (size - written));
+        DWORD count = 0;
+        if (!WriteFile(file, data + written, chunk, &count, NULL) || count == 0) {
+            failed = 1;
+            break;
+        }
+        written += count;
+    }
+    if (!CloseHandle(file)) failed = 1;
+    return failed ? -1 : 0;
+}
+#endif
+
 /* Writes ALL files in the bundle under out_dir (recursive). */
 int gcb_extract_all(const GcbBundle *b, const char *out_dir) {
     if (!b || !b->valid || !out_dir) { gcb_set_error("GCB: extract null param"); return -1; }
@@ -310,14 +560,33 @@ int gcb_extract_all(const GcbBundle *b, const char *out_dir) {
         return -1;
     }
 
+#ifndef _WIN32
+    int root_flags = O_RDONLY | O_DIRECTORY;
+#ifdef O_CLOEXEC
+    root_flags |= O_CLOEXEC;
+#endif
+    int root_fd = open(out_dir, root_flags);
+    if (root_fd < 0) {
+        gcb_set_error("GCB: cannot open extract directory");
+        return -1;
+    }
+#endif
+
     /* 1) Create directory entries — so empty directories (like assets/) are kept.
        Otherwise only directories containing files would be written to disk. */
     for (uint32_t i = 0; i < b->entry_count; i++) {
         if (b->entries[i].type != GCB_ENTRY_DIR) continue;
         if (!b->entries[i].path[0]) continue;   /* skip the root directory entry */
-        char full[8192];
-        build_out_path(full, sizeof(full), out_dir, b->entries[i].path);
-        if (mkdir_p(full) != 0) {
+        if (extract_directory(
+#ifdef _WIN32
+                out_dir,
+#else
+                root_fd,
+#endif
+                b->entries[i].path) != 0) {
+#ifndef _WIN32
+            close(root_fd);
+#endif
             gcb_set_error("GCB: cannot create extract subdirectory");
             return -1;
         }
@@ -326,26 +595,23 @@ int gcb_extract_all(const GcbBundle *b, const char *out_dir) {
     /* 2) Write files — create the parent directory if it does not exist. */
     for (uint32_t i = 0; i < b->entry_count; i++) {
         if (b->entries[i].type != GCB_ENTRY_FILE) continue;
-        char full[8192];
-        build_out_path(full, sizeof(full), out_dir, b->entries[i].path);
-
-        char parent[8192];
-        snprintf(parent, sizeof(parent), "%s", full);
-        char *slash = strrchr(parent, '\\');
-        if (!slash) slash = strrchr(parent, '/');
-        if (slash) {
-            *slash = '\0';
-            if (parent[0]) mkdir_p(parent);
-        }
-        if ((size_t)b->entries[i].offset + (size_t)b->entries[i].size > b->size) {
-            gcb_set_error("GCB: extract entry out of bounds");
+        if (extract_file(
+#ifdef _WIN32
+                out_dir,
+#else
+                root_fd,
+#endif
+                b->entries[i].path, b->data + b->entries[i].offset,
+                b->entries[i].size) != 0) {
+#ifndef _WIN32
+            close(root_fd);
+#endif
+            gcb_set_error("GCB: cannot safely write extracted file");
             return -1;
         }
-        FILE *f = fopen(full, "wb");
-        if (!f) { gcb_set_error("GCB: cannot write extract"); return -1; }
-        size_t wr = fwrite(b->data + b->entries[i].offset, 1, b->entries[i].size, f);
-        fclose(f);
-        if (wr != b->entries[i].size) { gcb_set_error("GCB: extract write short"); return -1; }
     }
+#ifndef _WIN32
+    close(root_fd);
+#endif
     return 0;
 }

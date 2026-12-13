@@ -101,8 +101,25 @@ static void gcl_shared_init(void) {
     g_gcl_shm = (GclShmState *)MapViewOfFile(g_gcl_shm_map, FILE_MAP_ALL_ACCESS, 0, 0, 0);
     if (!g_gcl_shm) { CloseHandle(g_gcl_shm_map); g_gcl_shm_map = NULL; CloseHandle(g_gcl_shm_file); g_gcl_shm_file = NULL; g_gcl_shared_ready = 1; return; }
 #else
-    g_gcl_shm_fd = open(g_gcl_shared_path, O_RDWR | O_CREAT, 0644);
+    {
+        int flags = O_RDWR | O_CREAT;
+#ifdef O_CLOEXEC
+        flags |= O_CLOEXEC;
+#endif
+#ifdef O_NOFOLLOW
+        flags |= O_NOFOLLOW;
+#endif
+        g_gcl_shm_fd = open(g_gcl_shared_path, flags, 0600);
+    }
     if (g_gcl_shm_fd < 0) { g_gcl_shared_ready = 1; return; }
+    struct stat st;
+    if (fstat(g_gcl_shm_fd, &st) != 0 || !S_ISREG(st.st_mode) ||
+        fchmod(g_gcl_shm_fd, 0600) != 0) {
+        close(g_gcl_shm_fd);
+        g_gcl_shm_fd = -1;
+        g_gcl_shared_ready = 1;
+        return;
+    }
     if (ftruncate(g_gcl_shm_fd, (off_t)sizeof(GclShmState)) != 0) { close(g_gcl_shm_fd); g_gcl_shm_fd = -1; g_gcl_shared_ready = 1; return; }
     void *p = mmap(NULL, sizeof(GclShmState), PROT_READ | PROT_WRITE, MAP_SHARED, g_gcl_shm_fd, 0);
     if (p == MAP_FAILED) { close(g_gcl_shm_fd); g_gcl_shm_fd = -1; g_gcl_shared_ready = 1; return; }

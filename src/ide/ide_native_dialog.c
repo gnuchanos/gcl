@@ -44,6 +44,12 @@ char *gcl_ide_native_dialog(int save, const char *initial_dir) {
     return NULL;
 }
 
+char *gcl_engine_native_dialog(int save, const char *initial_dir,
+                               int *dialog_available) {
+    if (dialog_available) *dialog_available = 1;
+    return gcl_ide_native_dialog(save, initial_dir);
+}
+
 char *gcl_ide_native_dialog_folder(char *out, size_t outsz) {
     BROWSEINFOA bi;
     memset(&bi, 0, sizeof(bi));
@@ -199,6 +205,7 @@ char *gcl_ide_native_dialog(int save, const char *initial_dir) {
         char *r = run_capture(args);
         if (r && r[0]) return r;
         free(r);
+        return NULL;
     }
     if (has_cmd("kdialog")) {
         char dirname[4096];
@@ -208,6 +215,7 @@ char *gcl_ide_native_dialog(int save, const char *initial_dir) {
         char *r = run_capture(save ? save_args : open_args);
         if (r && r[0]) return r;
         free(r);
+        return NULL;
     }
     /* Fallback: simple text file path picker using printf */
     fprintf(stderr, "No zenity/kdialog found. Enter a file path (or leave empty to cancel): ");
@@ -221,6 +229,34 @@ char *gcl_ide_native_dialog(int save, const char *initial_dir) {
             if (r) memcpy(r, line, l + 1);
             return r;
         }
+    }
+    return NULL;
+}
+
+char *gcl_engine_native_dialog(int save, const char *initial_dir,
+                               int *dialog_available) {
+    if (dialog_available) *dialog_available = 0;
+    if (has_cmd("zenity")) {
+        char filename_arg[4096];
+        snprintf(filename_arg, sizeof(filename_arg), "--filename=%s/",
+                 initial_dir ? initial_dir : ".");
+        char *open_args[] = { "zenity", "--file-selection", filename_arg,
+                              NULL };
+        char *save_args[] = { "zenity", "--file-selection", "--save",
+                              "--confirm-overwrite", filename_arg, NULL };
+        if (dialog_available) *dialog_available = 1;
+        return run_capture(save ? save_args : open_args);
+    }
+    if (has_cmd("kdialog")) {
+        char dirname[4096];
+        snprintf(dirname, sizeof(dirname), "%s/",
+                 initial_dir ? initial_dir : ".");
+        char *open_args[] = { "kdialog", "--getopenfilename", dirname, "*",
+                              NULL };
+        char *save_args[] = { "kdialog", "--getsavefilename", dirname, "*",
+                              NULL };
+        if (dialog_available) *dialog_available = 1;
+        return run_capture(save ? save_args : open_args);
     }
     return NULL;
 }

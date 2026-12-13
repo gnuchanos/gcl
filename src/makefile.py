@@ -15,6 +15,7 @@ stay runnable everywhere (see language/tests/run_raylib_tests.py).
 Build output (simple_doc.md):
   build/<os>/
       gcl[.exe]
+      gcl-engine[.exe]
       Programs/
         Ide.dll|.so
       Library/
@@ -49,6 +50,7 @@ import shutil
 import subprocess
 import sys
 import sysconfig
+import tempfile
 from pathlib import Path
 
 try:
@@ -291,10 +293,24 @@ COMPLETE_TEST_SRCS = [
 ]
 
 SHARED_STATE_TEST_SRCS = ["src/tests/test_shared_state.c"]
+ECS_TEST_SRCS = ["src/tests/test_ecs.c", "src/Engine/gcl_ecs.c"]
+SCENE_TEST_SRCS = [
+    "src/tests/test_scene.c",
+    "src/Engine/gcl_scene.c",
+    "src/Engine/gcl_ecs.c",
+]
+IDE_PROC_TEST_SRCS = [
+    "src/tests/test_ide_proc.c",
+    "src/ide/ide_proc.c",
+]
 
 
 def exe_name() -> str:
     return "gcl.exe" if os_name() == "windows" else "gcl"
+
+
+def engine_exe_name() -> str:
+    return "gcl-engine.exe" if os_name() == "windows" else "gcl-engine"
 
 
 def dll_ext() -> str:
@@ -991,12 +1007,16 @@ def build_raylib() -> Path:
     clone_raylib()
     graphics = detect_raylib_graphics()
     lib = RAYLIB_SRC / "libraylib.a"
+    hdr_marker = RAYLIB_SRC / ".gcl-hdr-texture-support"
+    hdr_configuration = "SUPPORT_FILEFORMAT_HDR=1\n"
+    hdr_enabled = (hdr_marker.is_file() and
+                   hdr_marker.read_text(encoding="ascii") == hdr_configuration)
     # Hazir arsiv iki sarti da saglamali: DOGRU PLATFORM icin derlenmis olmali
     # (bkz. raylib_arch_matches) VE DOGRU GL SURUMU icin derlenmis olmali.
     # Ikincisi olmadan, bir makinede uretilen 3.3 arsivi baska bir makineye
     # tasindiginda "hazir" sayilir ve o makinede hic acilmaz; GL surumu
     # donanima bagli oldugu icin bu tasima normal bir durumdur.
-    if lib.exists() and raylib_arch_matches(lib):
+    if lib.exists() and hdr_enabled and raylib_arch_matches(lib):
         built_for = _raylib_gl_variant(lib)
         wanted = "21" if graphics == GRAPHICS_GL21 else "33"
         if not built_for or built_for == wanted:
@@ -1005,6 +1025,9 @@ def build_raylib() -> Path:
             return RAYLIB_SRC
         print(f"[gcl] mevcut Raylib arsivi GL {built_for} icin derlenmis, "
               f"bu makine GL {wanted} istiyor — yeniden derlenecek", flush=True)
+    elif lib.exists() and not hdr_enabled:
+        print("[gcl] Raylib arsivi HDR texture desteği içermiyor — yeniden derlenecek",
+              flush=True)
     # Incompatible platform archive (for example, Windows mingw .a used on Linux) → delete both .a and .o,
     # then build locally. While MinGW objects remain, `make` rebuilds the archive and the result is still COFF (R_AMD64_IMAGEBASE).
     if lib.exists():
@@ -1030,12 +1053,50 @@ def build_raylib() -> Path:
     # GPU'da hicbir pencere acilamaz (bkz. yukaridaki not).
     print(f"[gcl] Raylib GRAPHICS={graphics}", flush=True)
     run([make_tool, "PLATFORM=PLATFORM_DESKTOP", "RAYLIB_LIBTYPE=STATIC",
-         f"GRAPHICS={graphics}"], cwd=RAYLIB_SRC)
+         f"GRAPHICS={graphics}",
+         "CUSTOM_CFLAGS=-DSUPPORT_FILEFORMAT_HDR=1"], cwd=RAYLIB_SRC)
+    if not lib.is_file():
+        raise RuntimeError(f"Raylib HDR texture build did not produce {lib}")
+    hdr_marker.write_text(hdr_configuration, encoding="ascii")
     stems = list(RAYLIB_SRC.glob("libraylib*.a"))
     if stems:
         print(f"[gcl] Raylib built: {stems[0]} "
               f"(GL {_raylib_gl_variant(stems[0]) or '?'})", flush=True)
     return RAYLIB_SRC
+
+
+def build_engine_host(build_dir: Path, raylib_src: Path) -> Path:
+    """Build the separate GCL Engine process."""
+    raylib_archive = raylib_src / "libraylib.a"
+    if not raylib_archive.exists():
+        raise FileNotFoundError(f"Raylib static library not found: {raylib_archive}")
+    output = build_dir / engine_exe_name()
+    command = [
+        "gcc", "-std=c99", "-Wall", "-Wextra", "-Wno-unused-parameter",
+        "-D_POSIX_C_SOURCE=200809L",
+        "-I", "Engine",
+        "-I", str(raylib_src),
+        "-I", str(RAYGUI_SRC),
+        "-I", str(RAYGUI_DIR / "examples" / "styles"),
+        "Engine/gcl_engine.c",
+        "Engine/gcl_engine_ui.c",
+        "Engine/gcl_scene.c",
+        "Engine/gcl_ecs.c",
+        "ide/ide_native_dialog.c",
+        str(FREEFONT_EMBED),
+        str(raylib_archive),
+    ]
+    if os_name() == "windows":
+        command += [
+            "-lwinmm", "-lgdi32", "-lopengl32", "-luser32",
+            "-lshell32", "-lcomdlg32", "-lole32", "-lm",
+        ]
+    else:
+        command += ["-lGL", "-lpthread", "-ldl", "-lrt", "-lX11", "-lm"]
+    command += ["-o", str(output)]
+    run(command, cwd=ROOT)
+    print(f"[gcl] built scene engine {output}", flush=True)
+    return output
 
 
 def normalize_nix_py_lib(py_lib):
@@ -1620,6 +1681,7 @@ def build_gcl() -> Path:
     build_dir = BUILD_ROOT / os_name()
     build_dir.mkdir(parents=True, exist_ok=True)
     exe = build_dir / exe_name()
+    build_engine_host(build_dir, raylib_src)
     build_modules(build_dir)
     build_raylib_module(build_dir)
     build_raygui_module(build_dir)
@@ -1771,7 +1833,9 @@ def run_test_suite(name: str, sources: list[str], include_dir: str) -> bool | No
     # SharedPipeline yolu da verilir. Kullanilmayan bir -I zararsizdir.
     cmd = ["gcc", "-std=c99", "-D_POSIX_C_SOURCE=200809L",
            "-I", include_dir,
-           "-I", "language/_SRC/SharedPipeline"] + sources + ["-o", str(exe), "-lm"]
+           "-I", "language/_SRC/SharedPipeline",
+           "-I", "src/include", "-I", str(RAYLIB_SRC)] + sources + [
+               "-o", str(exe), "-lm"]
     if not run_optional(cmd, cwd=REPO_ROOT):
         print(f"[gcl] ERROR: {name} derlenemedi (test paketi çalıştırılamadı)",
               file=sys.stderr, flush=True)
@@ -1878,8 +1942,104 @@ def run_embed_smoke(build_dir: Path, runtime: str) -> bool:
     return False
 
 
+def run_engine_cli_smoke(build_dir: Path) -> bool:
+    """Check direct and gcl-routed engine CLI without creating a window."""
+    engine = build_dir / engine_exe_name()
+    launcher = build_dir / exe_name()
+    try:
+        help_result = subprocess.run(
+            [str(engine), "--help"], cwd=REPO_ROOT, capture_output=True,
+            text=True, encoding="utf-8", errors="replace", timeout=10,
+            check=False)
+        if help_result.returncode != 0 or "Usage: gcl-engine" not in help_result.stdout:
+            raise RuntimeError(
+                f"help exited {help_result.returncode}: "
+                f"{help_result.stdout}{help_result.stderr}")
+        routed_help = subprocess.run(
+            [str(launcher), "-engine", "--help"], cwd=REPO_ROOT,
+            capture_output=True, text=True, encoding="utf-8", errors="replace",
+            timeout=10, check=False)
+        if (routed_help.returncode != 0 or
+                "Usage: gcl-engine" not in routed_help.stdout):
+            raise RuntimeError(
+                f"gcl -engine --help exited {routed_help.returncode}: "
+                f"{routed_help.stdout}{routed_help.stderr}")
+        with tempfile.TemporaryDirectory(
+                prefix="gcl engine smoke-", dir=TEMP_ROOT) as temporary:
+            project = Path(temporary) / "invalid.gcdata"
+            project.write_text('{"ecs":', encoding="utf-8")
+            result = subprocess.run(
+                [str(engine), str(project)], cwd=REPO_ROOT, capture_output=True,
+                text=True, encoding="utf-8", errors="replace", timeout=10,
+                check=False)
+            if result.returncode == 0 or "project.gcdata byte" not in result.stderr:
+                raise RuntimeError(
+                    f"invalid project exited {result.returncode}: "
+                    f"{result.stdout}{result.stderr}")
+            routed_result = subprocess.run(
+                [str(launcher), "-engine", str(project)], cwd=REPO_ROOT,
+                capture_output=True, text=True, encoding="utf-8",
+                errors="replace", timeout=10, check=False)
+            if (routed_result.returncode == 0 or
+                    "project.gcdata byte" not in routed_result.stderr):
+                raise RuntimeError(
+                    f"gcl -engine invalid project exited "
+                    f"{routed_result.returncode}: "
+                    f"{routed_result.stdout}{routed_result.stderr}")
+    except (OSError, RuntimeError, subprocess.TimeoutExpired) as exc:
+        print(f"[gcl] ERROR: engine CLI smoke test failed: {exc}",
+              file=sys.stderr, flush=True)
+        return False
+    return True
+
+
+def run_runner_alias_smoke(build_dir: Path) -> bool | None:
+    """Run each installed command alias through the built CLI and its runtimes."""
+    if os_name() != "gnuLinux":
+        return None
+
+    exe = build_dir / exe_name()
+    cases = (
+        ("run", "sample.gcsf",
+         '#native <Stdio>\nint main() { Stdio.printf("GCL alias OK\\n"); return 0; }\n',
+         "GCL alias OK"),
+        ("luarun", "sample.lua", 'print("Lua alias OK")\n', "Lua alias OK"),
+        ("pyrun", "sample.py", 'print("Python alias OK")\n', "Python alias OK"),
+    )
+    try:
+        with tempfile.TemporaryDirectory(prefix="gcl-runner-alias-", dir=TEMP_ROOT) as tmp:
+            root = Path(tmp)
+            bindir = root / "bin"
+            bindir.mkdir()
+            for name, _, _, _ in cases:
+                (bindir / name).symlink_to(exe)
+
+            env = dict(os.environ)
+            env["PATH"] = f"{bindir}{os.pathsep}{env.get('PATH', '')}"
+            for name, filename, content, expected in cases:
+                script = root / filename
+                script.write_text(content, encoding="utf-8")
+                result = subprocess.run(
+                    [name, str(script)], cwd=REPO_ROOT, env=env,
+                    capture_output=True, text=True, encoding="utf-8",
+                    errors="replace", timeout=30, check=False)
+                if result.returncode != 0 or expected not in result.stdout:
+                    print(f"[gcl] ERROR: {name} alias smoke test failed "
+                          f"(exit={result.returncode})", file=sys.stderr, flush=True)
+                    if result.stdout:
+                        print(result.stdout, file=sys.stderr, end="", flush=True)
+                    if result.stderr:
+                        print(result.stderr, file=sys.stderr, end="", flush=True)
+                    return False
+    except (OSError, subprocess.TimeoutExpired) as exc:
+        print(f"[gcl] ERROR: runner alias smoke test failed: {exc}",
+              file=sys.stderr, flush=True)
+        return False
+    return True
+
+
 def run_headless_layers(build_dir: Path) -> list[tuple[str, bool | None]]:
-    """Run headless parser, completion, state, embedding, and language checks.
+    """Run headless parser, IDE process, state, embedding, and language checks.
 
     TURN 28 — her katman ADIYLA dondurulur: main() artik tek satirlik bir ozet
     basiyor ve adsiz bir sonuc listesi ozette okunamaz.
@@ -1887,9 +2047,14 @@ def run_headless_layers(build_dir: Path) -> list[tuple[str, bool | None]]:
     return [
         ("ptest", run_test_suite("ptest", PARSER_TEST_SRCS, "language/_SRC/SharedPipeline")),
         ("ctest", run_test_suite("ctest", COMPLETE_TEST_SRCS, "language/_SRC/complete")),
+        ("ecs", run_test_suite("ecs", ECS_TEST_SRCS, "src/Engine")),
+        ("scene", run_test_suite("scene", SCENE_TEST_SRCS, "src/Engine")),
+        ("ide_proc", run_test_suite("ide_proc", IDE_PROC_TEST_SRCS, "src/ide")),
+        ("engine_cli", run_engine_cli_smoke(build_dir)),
         ("shared_state", run_test_suite("shared_state", SHARED_STATE_TEST_SRCS, "src/embed")),
         ("lua_embed", run_embed_smoke(build_dir, "lua")),
         ("python_embed", run_embed_smoke(build_dir, "python")),
+        ("runner_aliases", run_runner_alias_smoke(build_dir)),
         # Dil seviyesi golden testler gerçek gcl.exe'yi çalıştırır.
         ("gcsf", run_gcsf_suite()),
     ]
@@ -1903,14 +2068,16 @@ def run_headless_layers(build_dir: Path) -> list[tuple[str, bool | None]]:
 # A reader had no way to tell "no failures" from "not executed". The SKIPPED
 # line below closes that gap by naming what did not run, and by printing the
 # exact command that runs it.
-ALL_LAYER_NAMES = ("ptest", "ctest", "shared_state", "lua_embed",
-                   "python_embed", "gcsf", "raylib")
+ALL_LAYER_NAMES = ("ptest", "ctest", "ecs", "scene", "ide_proc", "engine_cli",
+                   "shared_state", "lua_embed",
+                   "python_embed", "runner_aliases", "gcsf", "raylib")
 
 # The window package is the only layer that needs a screen; when it is the one
 # that was skipped the hint has to say so, otherwise "run: ... all" invites the
 # reader to re-run the three layers they just watched pass.
-HEADLESS_LAYER_NAMES = ("ptest", "ctest", "shared_state", "lua_embed",
-                        "python_embed", "gcsf")
+HEADLESS_LAYER_NAMES = ("ptest", "ctest", "ecs", "scene", "ide_proc", "engine_cli",
+                        "shared_state", "lua_embed",
+                        "python_embed", "runner_aliases", "gcsf")
 
 
 def print_suite_summary(results: list[tuple[str, bool | None]],
@@ -2235,6 +2402,40 @@ def _ensure_path_in_shell(bin_dir: Path) -> None:
     print("[gcl] ya da yeni bir terminal acin.", flush=True)
 
 
+RUNNER_ALIASES = ("run", "luarun", "pyrun")
+
+
+def _runner_alias_points_to(alias: Path, executable: Path) -> bool:
+    if not alias.is_symlink():
+        return False
+    try:
+        target = Path(os.readlink(alias))
+    except OSError:
+        return False
+    if not target.is_absolute():
+        target = alias.parent / target
+    return os.path.abspath(target) == os.path.abspath(executable)
+
+
+def _check_runner_alias_conflicts(bin_dir: Path, executable: Path) -> None:
+    for name in RUNNER_ALIASES:
+        alias = bin_dir / name
+        if (alias.exists() or alias.is_symlink()) and not _runner_alias_points_to(alias, executable):
+            raise SystemExit(
+                f"[gcl] hata: '{alias}' zaten baska bir komut tarafindan kullaniliyor; "
+                "dosyayi tasimadan GCL runner alias'i kurulamiyor"
+            )
+
+
+def _install_runner_aliases(bin_dir: Path, executable: Path) -> None:
+    for name in RUNNER_ALIASES:
+        alias = bin_dir / name
+        if _runner_alias_points_to(alias, executable):
+            continue
+        alias.symlink_to(os.path.relpath(executable, bin_dir))
+        _chown_to_invoking_user(alias)
+
+
 def install_gcl_system() -> None:
     """Install the built CLI so it is callable as `gcl` from PATH.
 
@@ -2260,10 +2461,13 @@ def install_gcl_system() -> None:
     # reporting it the old way. This line tells the two apart at a glance.
     print(f"[gcl] calisan script: {Path(__file__).resolve()}", flush=True)
 
-    build_dir = build_gcl()
     bin_dir = _live_user_bin_dir()
     runtime_root = _live_runtime_root()
     install_dir = runtime_root / "gcl"
+    installed_exe = install_dir / exe_name()
+    _check_runner_alias_conflicts(bin_dir, installed_exe)
+
+    build_dir = build_gcl()
 
     runtime_root.mkdir(parents=True, exist_ok=True)
     if install_dir.exists() or install_dir.is_symlink():
@@ -2299,6 +2503,7 @@ def install_gcl_system() -> None:
     rel_target = os.path.relpath(install_dir / "gcl", bin_dir)
     launcher.symlink_to(rel_target)
     _chown_to_invoking_user(launcher)
+    _install_runner_aliases(bin_dir, installed_exe)
     _ensure_path_in_shell(bin_dir)
     # The profiles were written by root as well when sudo was used.
     _chown_to_invoking_user(_target_home() / ".profile")
@@ -2321,11 +2526,13 @@ def install_gcl_system() -> None:
     # with the same "gcl is now usable" line, so the next command the user typed
     # was the first news that anything was wrong. The checks below make the
     # install fail loudly, at the moment it fails, and say which path is wrong.
-    installed_exe = install_dir / exe_name()
     if not installed_exe.exists():
         raise SystemExit(f"[gcl] hata: kurulan program yok: {installed_exe}")
     if not launcher.exists():
         raise SystemExit(f"[gcl] hata: baslatici olusturulamadi: {launcher}")
+    for name in RUNNER_ALIASES:
+        if not (bin_dir / name).exists():
+            raise SystemExit(f"[gcl] hata: runner alias'i olusturulamadi: {bin_dir / name}")
 
     # Whether the directory is on PATH RIGHT NOW decides what the user has to do
     # next, and the two answers are different enough to be worth separating: one
@@ -2373,7 +2580,7 @@ def install_gcl_system() -> None:
     print(f"[gcl] installed: {launcher}", flush=True)
     print(f"[gcl] runtime: {install_dir}", flush=True)
     print(f"[gcl] shell PATH: {bin_dir}", flush=True)
-    print("[gcl] artık terminalde `gcl` komutu kullanılabilir", flush=True)
+    print("[gcl] artik `gcl`, `run`, `luarun` ve `pyrun` komutlari kullanilabilir", flush=True)
     if os_name() == "gnuLinux":
         print("[gcl] artık program başlatıcıda `GCL` olarak görünür", flush=True)
 
@@ -2384,11 +2591,17 @@ def uninstall_gcl_system() -> None:
 
     launcher = _live_user_bin_dir() / "gcl"
     installed = _live_runtime_root() / "gcl"
+    installed_exe = installed / exe_name()
 
     # The desktop entry goes with the program it names. Leaving it behind would
     # leave a launcher offering an entry whose Exec points at a file that is no
     # longer there — a program that fails to start and gives no reason.
     remove_desktop_entry()
+
+    for name in RUNNER_ALIASES:
+        alias = launcher.parent / name
+        if _runner_alias_points_to(alias, installed_exe):
+            alias.unlink()
 
     for path in (launcher, installed):
         if path.is_symlink() or path.exists():

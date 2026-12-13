@@ -1,7 +1,8 @@
 /* gcl_underwater_shader.h — SU ALTI EKRAN EFEKTI.
 
-   TASARIM (tek cumle): SUYUN ALTINDA blur + mavi + saydam; SUYUN USTUNDE
-   hicbir sey. Suyun ustundeki goruntu zaten 3B su yuzeyinin kendi
+   TASARIM: Kamera ve animasyonlu su yuzeyi her ekran pikselinde
+   karsilastirilir; suya giren bolume derinlikle artan mavi sogurma uygulanir.
+   Suyun ustundeki goruntu zaten 3B su yuzeyinin kendi
    shader'indan gelir (bkz. gcl_water_shader.h: dalga + gokyuzu yansimasi);
    bu dosya o goruntuye YALNIZCA kamera suya girdiginde dokunur.
 
@@ -11,21 +12,10 @@
         ALTINA iniyor mu? Iniyorsa piksel su altidir; inmiyorsa kuru kalir.
         Yarim batmisken ekranin bir kismi su altinda, gerisi normal olur.
 
-     2. DALGALANMA (UW_WARP) — goruntu, dalga alaninin EGIMIYLE bukulur.
-        Gormenin en tanidik isareti: suyun icinde her sey hafifce akar.
+     2. MAVI SOGURMA — derinlik arttikca goruntu su paletine cekilir.
+        Ekran bukunmesi ve caustic daireleri cizilmez.
 
-     3. BLUR + KROMATIK SAPMA — bes ornekli yumusatma; kirmizi ve mavi
-        kanallar ZIT yonlere kaydirilir (su bir prizma gibi davranir).
-
-     4. SOGURMA (UW_ABSORB) — kirmizi, yesil ve maviden ONCE sogurulur;
-        derinlik arttikca goruntu koyulasmakla kalmaz, MAVIYE KAYAR.
-
-     5. MAVI TON — sahne su paletine cekilir. KARARTMAZ, tonlar.
-
-     6. KURSAGI (UW_CAUSTIC) — dalga merceklerinin yuzey altinda biraktigi
-        parlak aglar; ag dalga alaninin KENDISINDEN turetilir.
-
-     7. SAYDAMLIK — alfa = suya giris siddeti. Kuru pikselde alfa 0'dir,
+     3. SAYDAMLIK — alfa = suya giris siddeti. Kuru pikselde alfa 0'dir,
         yani orada sahne AYNEN kalir.
 
    DALGA ALANI: 3B yuzeyle BIREBIR ayni formul (gcl_water_shader.h:
@@ -74,49 +64,8 @@
    (GPU ici kopya). Bkz. fragment govdesindeki "DOKU KOKENI" notu. */
 #define UW_U_FLIP     "uwFlip"
 
-/* ---------- AYARLAR ----------
-
-   UW_BLUR: bulaniklik yaricapi (piksel). Kucuk: amac goruntuyu dagitmak
-            degil, suda gorusun yumusadigini hissettirmek.
-   UW_TINT: mavi tonun siddeti.
-
-   UW_LIGHT: tona EKLENEN BEYAZ orani. 0.55 IDI VE YANLISTI: saf beyazin
-   %55'i tona karistiginda ton (0.09,0.25,0.35) yerine ~(0.59,0.66,0.71)
-   oluyor, yani neredeyse BEYAZ. Su altinda ekranin boya gibi bembeyaz
-   gorunmesinin sebebi buydu. Ton, suyun KENDI rengi olmali; beyaz serpme
-   yalnizca goruntunun gomulmesini engelleyecek kadar tutulur. */
-#define UW_BLUR  2.4
-/* UW_TINT / UW_LIGHT: su tonunun siddeti ve tona eklenen beyaz.
-   Ikisi de 0.70 / 0.32'ye cikarildi ve YANLISTI: ekran "hayvan gibi beyaz
-   parladi" ve suyun dibinde on gorunmez oldu. Ton suyun rengini ANLATIR,
-   ekrani yakmaz; 0.55 / 0.10 belgelenmis ve dogru degerlerdir. */
-#define UW_TINT  0.55
-#define UW_LIGHT 0.10
-
-/* UW_WARP: dalgalanmanin genligi, EKRAN ORANI. Su altinda goruntu, yuzeyin
-   egimiyle bukulur; gormenin en tanidik isareti budur. 0.012 = ekranin
-   ~%1.2'si; okunurlugu bozmadan "suyun icindeyim" dedirten deger.
-
-   UW_CHROMA: kromatik sapma, PIKSEL. Kirmizi ve mavi kanallar farkli
-   bukulur, cunku su bir prizma gibi davranir. 2 piksel: fark edilir ama
-   goruntuyu dagitmaz.
-
-   UW_ABSORB: sogurma. Kirmizi, suda ILK sogurulan renktir; derinlik
-   arttikca goruntu maviye kayar. Bu yalnizca bir ton DEGIL, kanal bazli bir
-   kayiptir - bu yuzden ayri bir katsayidir.
-
-   UW_CAUSTIC: kursagi parlakligi. Su yuzeyinden gecen isik, dalga
-   mercekleriyle yogunlasip parlak aglar birakir.
-
-   BU DORT SAYI, SHADER GOVDESINDEKI DORT #define ILE AYNI OLMAK ZORUNDADIR.
-   Govde C makrolarini GOREMEZ (ardisik string literaline acilir), bu yuzden
-   degerler orada AYRICA yazilir; buradaki blok onlarin AYNASIDIR, ikinci bir
-   ayar yeri DEGIL. Ikisi ayrisirsa yorum YALAN soyler: burasi 0.012 derken
-   govdede 0.0100 kalmasi tam olarak bu hataydi. */
-#define UW_WARP   0.0100
-#define UW_CHROMA 2.0
-#define UW_ABSORB 0.45
-#define UW_CAUSTIC 0.55
+/* Ekran bukunmesi, kromatik sapma, blur ve caustic daireleri bilerek
+   shader disindadir; su altinda goruntu okunakli ve sabit kalir. */
 
 /* VERTEX ASAMASI. raylib'in cizim partisi uzerinden gecer. */
 #define UNDERWATER_VERTEX_SRC \
@@ -237,115 +186,33 @@
 "       Mesafeler carpanla buyur (1.5, 2.5, 4.3 ... ~1900): yakin plandan\n" \
 "       ufka kadar tek geciste taranir. Sabit kisa bir mesafe yetmezdi,\n" \
 "       cunku ufka yakin isinlar yuzeye cok uzakta yaklasir. */\n" \
-"    /* ---------- YUZME KILIDI: KAMERA SANAL OLARAK YUZEYIN ALTINDA ----------\n" \
-"\n" \
-"       BURASI \"SU ALTINA GIRIYORUM AMA HICBIR SEY OLMUYOR\" HATASININ KOKU.\n" \
-"\n" \
-"       Fizik, YUZME modunda kafayi SU YUZEYINE KILITLER (bkz.\n" \
-"       gcl_raylib_fps.c: swim_move -> `max_feet = surface - Height`).\n" \
-"       Yani kamera yuzeyin TAM USTUNDE kalir; `camF` hicbir zaman\n" \
-"       negatife inmez ve asagidaki `camF < 0.05` kapisi HIC ACILMAZ.\n" \
-"       Oyuncu suyun icinde, gogsune kadar batmis olsa bile ekranda\n" \
-"       TEK BIR su alti pikseli olusmaz - bildirilen hal TAM OLARAK budur.\n" \
-"\n" \
-"       Cozum: oyuncu suyun ICINDEYKEN (uwSubmerge > 0) kamerayi yuzeyin\n" \
-"       ALTINDA SAY. Pay KUCUK tutulur (0.35 m): gorunen yuzey yalnizca\n" \
-"       +-1.96*uwAmp = ~0.06 m gezingi icin bu pay fazlasiyla yeterli,\n" \
-"       buyuk bir pay kamerayi suyun COK altina koyar ve kenarda bile her\n" \
-"       isin suya girip ekrani tumden kaplar. */\n" \
 "    float wh = gclUwWave(uwCamPos.xz, uwTime);\n" \
-"    float camF = uwCamPos.y - (uwSurfaceY + wh*uwAmp) - uwSubmerge*0.35;\n" \
+"    float camF = uwCamPos.y - (uwSurfaceY + wh*uwAmp);\n" \
 "    float edge = 0.03 + 0.30*uwAmp;\n" \
-"    float wet  = 0.0;\n" \
-"    if (camF < 0.05) {\n" \
+"    float wet = 0.0;\n" \
+"    if (camF < edge) {\n" \
 "        float minF = 1.0e9;\n" \
-"        float t    = 1.5;\n" \
+"        float t = 1.5;\n" \
 "        for (int i = 0; i < 16; ++i) {\n" \
-"            vec3  p = uwCamPos + dir*t;\n" \
-"            float h2 = gclUwWave(p.xz, uwTime);\n" \
-"            float f = p.y - (uwSurfaceY + h2*uwAmp);\n" \
-"            if (f < minF) minF = f;\n" \
-"            /* ERKEN CIKIS - CIKTISI DEGISTIRMEZ.\n" \
-"\n" \
-"               `occ` minF'yi YALNIZCA `-edge` esigine gore okur: minF bu\n" \
-"               esigin altina indigi anda smoothstep 0 doner, yani occ TAM\n" \
-"               1'dir - ve minF daha da dusse bile bu DEGISMEZ. Kalan\n" \
-"               ornekleri hesaplamak, coktan kesinlesmis bir sonuc icin\n" \
-"               sinus harcamaktir. Kamera suyun altindayken ilk ornek bunu\n" \
-"               zaten saglar; dongu 16 yerine 1-2 adimda biter. */\n" \
+"            vec3 p = uwCamPos + dir*t;\n" \
+"            float wave = gclUwWave(p.xz, uwTime);\n" \
+"            float surfaceF = p.y - (uwSurfaceY + wave*uwAmp);\n" \
+"            if (surfaceF < minF) minF = surfaceF;\n" \
 "            if (minF <= -edge) break;\n" \
 "            t *= 1.7;\n" \
 "        }\n" \
-"        float occ  = 1.0 - smoothstep(-edge, edge, minF);\n" \
-"        float camU = smoothstep(0.06, -0.06, camF);\n" \
-"        wet = occ*camU;\n" \
+"        float rayWet = 1.0 - smoothstep(-edge, edge, minF);\n" \
+"        float cameraWet = 1.0 - smoothstep(-edge, edge, camF);\n" \
+"        wet = rayWet*cameraWet;\n" \
 "    }\n" \
 "    float amt = sub*wet;\n" \
 "    if (amt <= 0.004) { GCL_FRAG = vec4(GCL_TEX(texture0, suv).rgb, 0.0); return; }\n" \
-"    /* ---------- 1. DALGALANMA ----------\n" \
-"\n" \
-"       Goruntuyu dalga alaninin EGIMI buker. Egim, alanin iki komsu\n" \
-"       noktadaki farkiyla olculur (merkezi fark): boylece bukme, 3B\n" \
-"       yuzeyin o noktadaki egimiyle AYNI yonu ve AYNI fazi tasir.\n" \
-"\n" \
-"       UW_WARP kucuk tutulur cunku egim 8'e kadar cikabilir (uc sinusun\n" \
-"       frekans katsayilarinin toplami). Ham deger dogrudan uygulansaydi\n" \
-"       goruntu ekranin ~%10'u kadar kayar ve okunmaz hale gelirdi. */\n" \
-"    float e = 0.35;\n" \
-"    float hx1 = gclUwWave(uwCamPos.xz + vec2(e, 0.0), uwTime);\n" \
-"    float hx0 = gclUwWave(uwCamPos.xz - vec2(e, 0.0), uwTime);\n" \
-"    float hy1 = gclUwWave(uwCamPos.xz + vec2(0.0, e), uwTime);\n" \
-"    float hy0 = gclUwWave(uwCamPos.xz - vec2(0.0, e), uwTime);\n" \
-"    vec2  warp = vec2(hx1 - hx0, hy1 - hy0)*UW_WARP*amt;\n" \
-"    vec2  wuv  = suv + warp;\n" \
-"    /* ---------- 2. BLUR + KROMATIK SAPMA ----------\n" \
-"\n" \
-"       Bes ornekli yumusatma ve kanal bazli kaydirma TEK geciste: yesil\n" \
-"       bulanik tabandan, kirmizi ile mavi ise ZIT yonlerdeki\n" \
-"       orneklerden gelir. Su bir prizma gibi davranir; kanallari ayri\n" \
-"       ayri bukmek, tek bir ortak kaydirmadan daha inandiricidir ve\n" \
-"       maliyeti yalnizca iki ek ornektir. */\n" \
-"    float r    = UW_BLUR*px.x;\n" \
-"    vec3  blur = GCL_TEX(texture0, wuv).rgb*0.40\n" \
-"               + GCL_TEX(texture0, wuv + vec2( r, 0.0)).rgb*0.15\n" \
-"               + GCL_TEX(texture0, wuv + vec2(-r, 0.0)).rgb*0.15\n" \
-"               + GCL_TEX(texture0, wuv + vec2(0.0,  r)).rgb*0.15\n" \
-"               + GCL_TEX(texture0, wuv + vec2(0.0, -r)).rgb*0.15;\n" \
-"    vec2  ca   = vec2(UW_CHROMA*px.x, 0.0)*amt;\n" \
-"    vec3  col  = vec3(GCL_TEX(texture0, wuv + ca).r,\n" \
-"                      blur.g,\n" \
-"                      GCL_TEX(texture0, wuv - ca).b);\n" \
-"    /* ---------- 3. SOGURMA ----------\n" \
-"\n" \
-"       Su, kirmiziyi yesilden ve maviden ONCE sogurur. Bu yuzden\n" \
-"       derinlik arttikca goruntu yalnizca koyulasmaz, MAVIYE KAYAR.\n" \
-"       Kanal bazli bu kayip duz bir ton karisimi DEGILDIR; ikisi\n" \
-"       birlikte kullanilir. */\n" \
-"    col.r *= 1.0 - UW_ABSORB*amt;\n" \
-"    col.g *= 1.0 - UW_ABSORB*0.35*amt;\n" \
-"    /* ---------- 4. MAVI TON ----------\n" \
-"\n" \
-"       Hedef renk su paletinden secilip AYDINLATILIR; boylece ton\n" \
-"       eklerken goruntu KARARMAZ. */\n" \
-"    vec3 tint = mix(uwShallow, uwDeep, 0.45 + 0.35*uv.y);\n" \
-"    tint = mix(tint, vec3(1.0), UW_LIGHT);\n" \
-"    col = mix(col, tint, UW_TINT*amt);\n" \
-"    /* ---------- 5. KURSAGI (CAUSTIC) ----------\n" \
-"\n" \
-"       Su yuzeyinden gecen isik, dalga mercekleriyle yogunlasip yuzeyin\n" \
-"       altinda parlak aglar birakir. Ag dalga alaninin KENDISINDEN\n" \
-"       turetilir: ayni alan hem yuzeyi buker hem kursagi cizer, boylece\n" \
-"       ikisi hicbir zaman hizasiz kalmaz. */\n" \
-"    float cuv = gclUwWave(wuv*6.0 + vec2(uwTime*0.08, uwTime*0.05), uwTime*0.60);\n" \
-"    float caustic = pow(clamp(cuv*0.35 + 0.5, 0.0, 1.0), 3.0);\n" \
-"    col += tint*caustic*(UW_CAUSTIC*amt);\n" \
-"    /* EKRAN BEYAZA VARAMAZ. Ton karisimi tek basina yeterli degil:\n" \
-"       sahnenin kendisi (gokyuzu, gunesli arazi) zaten 1.0 olabilir ve\n" \
-"       blur onu yayar. Tavan, su altinda DUZ BEYAZ ihtimalini kapatir. */\n" \
-"    col = min(col, vec3(0.82));\n" \
-"    /* ---------- 3. SAYDAMLIK ----------\n" \
-"\n" \
-"       alfa = giris siddeti. Kuru pikselde 0'dir; orada sahne AYNEN kalir. */\n" \
+"    /* Calm depth tint: no screen wobble, blur, chromatic split, or circles. */\n" \
+"    vec3 sceneColor = GCL_TEX(texture0, suv).rgb;\n" \
+"    vec3 tint = mix(uwShallow, uwDeep, clamp(0.25 + 0.55*uv.y, 0.0, 1.0));\n" \
+"    vec3 col = mix(sceneColor, tint, 0.50);\n" \
+"    col.r *= mix(0.92, 0.74, amt);\n" \
+"    col.g *= mix(0.97, 0.90, amt);\n" \
 "    GCL_FRAG = vec4(col, amt);\n" \
 "}\n"
 

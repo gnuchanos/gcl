@@ -208,10 +208,94 @@ void project_find_gcdata(Editor *ed, char *out, size_t outsz) {
         if (!bases[i] || !bases[i][0]) continue;
         if (fs_is_dir(bases[i])) {
             snprintf(out, outsz, "%s/project.gcdata", bases[i]);
-            if (fopen(out, "rb")) { fclose(fopen(out, "rb")); return; }
+            FILE *project_file = fopen(out, "rb");
+            if (project_file) {
+                fclose(project_file);
+                return;
+            }
         }
     }
     out[0] = '\0';
+}
+
+int editor_project_is_engine(Editor *ed) {
+    char gcdata[4096];
+    char contents[8192];
+    FILE *file;
+    size_t read_count;
+    if (!ed) return 0;
+    project_find_gcdata(ed, gcdata, sizeof(gcdata));
+    if (!gcdata[0]) return 0;
+    file = fopen(gcdata, "rb");
+    if (!file) return 0;
+    read_count = fread(contents, 1, sizeof(contents) - 1, file);
+    if (ferror(file)) {
+        fclose(file);
+        return 0;
+    }
+    fclose(file);
+    contents[read_count] = '\0';
+    return strstr(contents, "\"project_type\"") != NULL &&
+           strstr(contents, "\"gcl_engine\"") != NULL;
+}
+
+void editor_preview_project(Editor *ed) {
+    char gcdata[4096];
+    char engine[4096];
+    char base_dir[4096];
+    char main_gcsf[8192];
+    const char *exe_dir;
+    const char *engine_name;
+    const char *separator;
+    const char *argv[3];
+    int written;
+    if (!ed) return;
+    project_find_gcdata(ed, gcdata, sizeof(gcdata));
+    if (!gcdata[0]) {
+        snprintf(ed->output, sizeof(ed->output),
+                 "Error: no project.gcdata found (open/create a project first)\n");
+        ed->output_len = strlen(ed->output);
+        ed->output_visible = 1;
+        return;
+    }
+    fs_parent_dir(gcdata, base_dir, sizeof(base_dir));
+    if (snprintf(main_gcsf, sizeof(main_gcsf), "%s/main.gcsf", base_dir) >=
+        (int)sizeof(main_gcsf)) {
+        snprintf(ed->output, sizeof(ed->output),
+                 "Error: main.gcsf path is too long\n");
+        ed->output_len = strlen(ed->output);
+        ed->output_visible = 1;
+        return;
+    }
+    if (FileExists(main_gcsf)) tab_add(ed, main_gcsf);
+    exe_dir = getenv("GCL_EXE_DIR");
+    if (!exe_dir || !exe_dir[0]) {
+        snprintf(ed->output, sizeof(ed->output),
+                 "Error: GCL_EXE_DIR is not set; cannot locate gcl-engine\n");
+        ed->output_len = strlen(ed->output);
+        ed->output_visible = 1;
+        return;
+    }
+#ifdef _WIN32
+    engine_name = "gcl-engine.exe";
+    separator = "\\";
+#else
+    engine_name = "gcl-engine";
+    separator = "/";
+#endif
+    written = snprintf(engine, sizeof(engine), "%s%s%s",
+                       exe_dir, separator, engine_name);
+    if (written < 0 || (size_t)written >= sizeof(engine)) {
+        snprintf(ed->output, sizeof(ed->output),
+                 "Error: gcl-engine path is too long\n");
+        ed->output_len = strlen(ed->output);
+        ed->output_visible = 1;
+        return;
+    }
+    argv[0] = engine;
+    argv[1] = gcdata;
+    argv[2] = NULL;
+    gcl_ide_proc_start_argv(ed, argv, "Scene Preview", NULL);
 }
 
 void editor_run_project(Editor *ed) {
@@ -340,12 +424,15 @@ void run_project_dialog(Editor *ed) {
             int lua_scene = ed->new_project_lua_scene;
             int py_scene = ed->new_project_python_scene;
             int want_embed = (lua_on || py_on);
+            int engine_project = ed->new_project_engine_project;
 
             fputs("#native <Stdio>\n", mf);
             if (want_embed) fputs("#native <Embed>\n", mf);
-            if (gcl_raylib) fputs("#native <Raylib>\n", mf);
+            if (gcl_raylib && !engine_project)
+                fputs("#native <Raylib>\n", mf);
 
-            if (gcl_scene == 0 && !gcl_raylib && !want_embed) {
+            if (gcl_scene == 0 && (!gcl_raylib || engine_project) &&
+                !want_embed) {
                 /* Pure Empty — just hello world */
                 fputs("\nint main() {\n", mf);
                 fputs("    Stdio.printf(\"Hello, GCL!\\n\");\n", mf);
@@ -353,6 +440,13 @@ void run_project_dialog(Editor *ed) {
                 if (py_on)   fputs("    Embed.Run(type=\"python\");\n", mf);
                 fputs("    return 0;\n", mf);
                 fputs("}\n", mf);
+                fclose(mf);
+            } else if (engine_project) {
+                fputs("\nint main() {\n", mf);
+                fputs("    Stdio.printf(\"GCL Engine project ready.\\n\");\n", mf);
+                if (lua_on) fputs("    Embed.Run(type=\"lua\");\n", mf);
+                if (py_on) fputs("    Embed.Run(type=\"python\");\n", mf);
+                fputs("    return 0;\n}\n", mf);
                 fclose(mf);
             } else {
                 /* GCL typedef struct camera definitions — equivalent to raylib
@@ -469,6 +563,8 @@ void run_project_dialog(Editor *ed) {
             int py_raylib = ed->new_project_open_python;
             fprintf(gf, "{\n");
             fprintf(gf, "  \"project_name\": \"%s\",\n", ed->project_name_input);
+            if (ed->new_project_engine_project)
+                fprintf(gf, "  \"project_type\": \"gcl_engine\",\n");
             fprintf(gf, "  \"developer_name\": \"developer\",\n");
             fprintf(gf, "  \"version\": 0.100,\n");
             /* Build-time exe icon (Windows PE resource / Linux .desktop). */
@@ -485,7 +581,18 @@ void run_project_dialog(Editor *ed) {
             fprintf(gf, "  \"gcl_external_path\": \"external\",\n");
             fprintf(gf, "  \"python_import_path\": \"scripts\",\n");
             fprintf(gf, "  \"lua_import_path\": \"scripts\",\n");
-            fprintf(gf, "  \"raylib_asset_directory_path\": \"assets\"\n");
+            fprintf(gf, "  \"raylib_asset_directory_path\": \"assets\",\n");
+            fprintf(gf, "  \"ecs\": {\n");
+            fprintf(gf, "    \"schema_version\": 1,\n");
+            fprintf(gf, "    \"entities\": [{\n");
+            fprintf(gf, "      \"id\": \"FPS Player\",\n");
+            fprintf(gf, "      \"components\": {\n");
+            fprintf(gf, "        \"transform\": {\"position\": [0, 0, 0], ");
+            fprintf(gf, "\"rotation_degrees\": [0, 0, 0], \"scale\": [1, 1, 1]},\n");
+            fprintf(gf, "        \"fps_player\": {}\n");
+            fprintf(gf, "      }\n");
+            fprintf(gf, "    }]\n");
+            fprintf(gf, "  }\n");
             fprintf(gf, "}\n");
             fclose(gf);
         }
@@ -494,8 +601,11 @@ void run_project_dialog(Editor *ed) {
             snprintf(lp, sizeof(lp), "%s/scripts/main.lua", full);
             FILE *lf = fopen(lp, "wb");
             if (lf) {
-                /* Scene: 0=Empty, 1=2D, 2=3D */
-                if (ed->new_project_lua_scene == 2) {
+                /* Engine projects use scripts without a separate Raylib window. */
+                if (ed->new_project_engine_project) {
+                    fputs("-- Embedded Lua for the GCL Engine project\n"
+                          "print(\"Lua runtime enabled\")\n", lf);
+                } else if (ed->new_project_lua_scene == 2) {
                     /* Lua 3D — real Camera3D table object */
                     fputs(
                         "-- GCL Lua 3D example\n"
@@ -576,8 +686,11 @@ void run_project_dialog(Editor *ed) {
             snprintf(pp2, sizeof(pp2), "%s/scripts/main.py", full);
             FILE *pf = fopen(pp2, "wb");
             if (pf) {
-                /* Scene: 0=Empty, 1=2D, 2=3D */
-                if (ed->new_project_python_scene == 2) {
+                /* Engine projects use scripts without a separate Raylib window. */
+                if (ed->new_project_engine_project) {
+                    fputs("# Embedded Python for the GCL Engine project\n"
+                          "print(\"Python runtime enabled\")\n", pf);
+                } else if (ed->new_project_python_scene == 2) {
                     /* Python 3D — real Camera3D dict object */
                     fputs(
                         "# GCL Python 3D example\n"
@@ -672,6 +785,7 @@ void run_project_dialog(Editor *ed) {
     snprintf(status_tmp, sizeof(status_tmp), "Project created: %s", full);
     str_copy_fixed(ed->status_msg, sizeof(ed->status_msg), status_tmp);
     ed->status_msg_time = GetTime();
+    if (ed->new_project_engine_project) editor_preview_project(ed);
 }
 
 void editor_build_project(Editor *ed) {

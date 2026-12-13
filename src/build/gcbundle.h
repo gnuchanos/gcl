@@ -78,7 +78,8 @@ typedef struct GcbBundle GcbBundle;
 
 /* ---------- Lifecycle ---------- */
 
-/* Opens the .gcBundle file in memory. Success: GcbBundle*, error: NULL. */
+/* Opens the .gcBundle file in memory. Success: GcbBundle*, error: NULL.
+   Malformed package names, entry paths, and file-data ranges are rejected. */
 GcbBundle *gcb_open(const char *path);
 
 /* Opens from an in-memory buffer. */
@@ -99,7 +100,8 @@ uint32_t gcb_entry_size(const GcbBundle *b, uint32_t i);
 const void *gcb_read_path(const GcbBundle *b, const char *path, uint32_t *size);
 
 /* Writes ALL files (file entries) in the bundle under out_dir.
-   Directories are created recursively. On first run, the built exe extracts
+   Directories are created recursively; symlink/reparse components below the
+   destination are refused. On first run, the built exe extracts
    this next to itself — so Library/, scripts/, assets/ are written to disk
    and the native modules + Embed.Run scripts are found. Success: 0, error: -1. */
 int gcb_extract_all(const GcbBundle *b, const char *out_dir);

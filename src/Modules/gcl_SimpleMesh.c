@@ -286,6 +286,22 @@ static int mesh_tri_full(const Mesh *m, int t,
 
 static GclOccluder g_occluder;
 
+typedef int (*GclRenderSizeFn)(int);
+
+static int mesh_render_width(int fallback) {
+    static GclRenderSizeFn fn;
+    if (!fn) fn = (GclRenderSizeFn)gcl_module_symbol(
+        "RaylibRender.dll", "gcl_render_screen_width");
+    return fn ? fn(fallback) : fallback;
+}
+
+static int mesh_render_height(int fallback) {
+    static GclRenderSizeFn fn;
+    if (!fn) fn = (GclRenderSizeFn)gcl_module_symbol(
+        "RaylibRender.dll", "gcl_render_screen_height");
+    return fn ? fn(fallback) : fallback;
+}
+
 /* Kameradan frustum kur. Donus 1 = gecerli perspektif kamera. */
 static int mesh_make_frustum(GclFrustum *f) {
     float st[11];
@@ -293,8 +309,8 @@ static int mesh_make_frustum(GclFrustum *f) {
     float w, h, aspect;
     if (!fn || !fn(st)) return 0;
     if ((int)st[10] != 0) return 0;            /* ortografik: eleme yapma */
-    w = (float)GetScreenWidth();
-    h = (float)GetScreenHeight();
+    w = (float)mesh_render_width(GetScreenWidth());
+    h = (float)mesh_render_height(GetScreenHeight());
     aspect = (h > 0.0f) ? (w / h) : (16.0f / 9.0f);
     gcl_frustum_from_camera(&st[0], &st[3], &st[6], st[9], aspect, f);
     return f->valid;
