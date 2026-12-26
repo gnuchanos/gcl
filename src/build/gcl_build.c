@@ -420,6 +420,26 @@ int gcl_export_project(const GclExportRequest *request,
         strcat(output_exe, output_ext);
         if (copy_runtime_executable(runtime_exe, output_exe) != 0)
             return build_error(error, error_size, "could not copy target export template executable");
+#ifdef _WIN32
+        /* MinGW's float128 support loads quadmath dynamically. Keep the DLL
+           beside the exported project executable so the Windows loader can
+           resolve it without requiring a compiler installation. */
+        {
+            char quadmath_template[GCL_BUILD_PATH_MAX];
+            char quadmath_output[GCL_BUILD_PATH_MAX];
+            if (path_join(quadmath_template, sizeof(quadmath_template),
+                          template_dir, "libquadmath-0.dll") != 0 ||
+                path_join(quadmath_output, sizeof(quadmath_output),
+                          output_dir, "libquadmath-0.dll") != 0)
+                return build_error(error, error_size, "quadmath runtime path is too long");
+            FILE *quadmath_file = fopen(quadmath_template, "rb");
+            if (quadmath_file) {
+                fclose(quadmath_file);
+                if (copy_runtime_executable(quadmath_template, quadmath_output) != 0)
+                    return build_error(error, error_size, "could not copy Windows quadmath runtime");
+            }
+        }
+#endif
         printf("Exported %s (%s, %s)\n", project_name, preset.platform, preset.architecture);
         printf("  executable: %s\n  bundle: %s\n", output_exe, output_bundle);
     } else {

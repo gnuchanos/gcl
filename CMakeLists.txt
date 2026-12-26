@@ -55,6 +55,16 @@ set(GCL_CORE
     src/gcl_main.c
 )
 add_executable(gcl ${GCL_CORE} "${CMAKE_BINARY_DIR}/icon_data.c")
+if(WIN32 AND MINGW)
+    get_filename_component(GCL_MINGW_BIN_DIR "${CMAKE_C_COMPILER}" DIRECTORY)
+    find_file(GCL_QUADMATH_DLL NAMES libquadmath-0.dll
+        PATHS "${GCL_MINGW_BIN_DIR}" NO_DEFAULT_PATH)
+    if(GCL_QUADMATH_DLL)
+        add_custom_command(TARGET gcl POST_BUILD
+            COMMAND "${CMAKE_COMMAND}" -E copy_if_different
+                "${GCL_QUADMATH_DLL}" "${CMAKE_RUNTIME_OUTPUT_DIRECTORY}/libquadmath-0.dll")
+    endif()
+endif()
 if(EMSCRIPTEN)
     set_target_properties(gcl PROPERTIES SUFFIX ".js")
     target_link_options(gcl PRIVATE
@@ -280,7 +290,12 @@ if(BUILD_TESTING)
     add_test(NAME test_build_safety COMMAND test_build_safety)
     set_tests_properties(test_build_safety PROPERTIES WORKING_DIRECTORY "${GCL_TEST_WORK}")
     add_test(NAME pipeline_regressions COMMAND "${CMAKE_COMMAND}" "-DGCL=$<TARGET_FILE:gcl>" "-DTEST_DIR=${CMAKE_BINARY_DIR}/pipeline" -P "${CMAKE_CURRENT_SOURCE_DIR}/src/tests/pipeline.cmake")
-    add_test(NAME precision_regressions COMMAND "${CMAKE_COMMAND}" "-DGCL=$<TARGET_FILE:gcl>" "-DTEST_DIR=${CMAKE_BINARY_DIR}/precision" -P "${CMAKE_CURRENT_SOURCE_DIR}/src/tests/precision.cmake")
+    if(WIN32 AND NOT GCL_QUADMATH_DLL)
+        set(GCL_SKIP_FLOAT128_TEST TRUE)
+    else()
+        set(GCL_SKIP_FLOAT128_TEST FALSE)
+    endif()
+    add_test(NAME precision_regressions COMMAND "${CMAKE_COMMAND}" "-DGCL=$<TARGET_FILE:gcl>" "-DTEST_DIR=${CMAKE_BINARY_DIR}/precision" "-DSKIP_FLOAT128=${GCL_SKIP_FLOAT128_TEST}" -P "${CMAKE_CURRENT_SOURCE_DIR}/src/tests/precision.cmake")
     if(GCL_GRAPHICS)
         add_executable(test_ide_proc src/tests/test_ide_proc.c src/ide/ide_proc.c)
         if(UNIX)
@@ -307,6 +322,9 @@ endif()
 
 # Preserve the runtime directory layout expected by the GCL loader.
 install(TARGETS gcl RUNTIME DESTINATION .)
+if(GCL_QUADMATH_DLL)
+    install(FILES "${GCL_QUADMATH_DLL}" DESTINATION .)
+endif()
 if(EMSCRIPTEN)
     install(FILES "${CMAKE_RUNTIME_OUTPUT_DIRECTORY}/gcl.wasm" DESTINATION . OPTIONAL)
     install(FILES templates/browser/index.html DESTINATION .)

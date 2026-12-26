@@ -8,6 +8,11 @@
 #include <stdint.h>
 #include <stdlib.h>
 #include <string.h>
+#ifdef _WIN32
+#include <fcntl.h>
+#include <io.h>
+#include <windows.h>
+#endif
 
 #define VX_CHUNK 16
 #define VX_RING 8
@@ -191,6 +196,30 @@ static double fn_draw(int argc,const char**argv){visible_count=0;int cx=0,cz=0,r
 static double fn_setdaylight(int argc,const char**argv){if(argc>0){daylight=(float)atof(argv[0]);if(daylight<0.08f)daylight=0.08f;if(daylight>1.0f)daylight=1.0f;}return daylight;}
 static int icon_tile(int id){switch(id){case 1:return 0;case 2:return 2;case 3:return 1;case 4:return 20;case 5:return 52;case 6:return 18;case 7:return 14;case 8:return 17;case 9:return 34;case 10:return 33;case 11:return 32;case 12:return 50;case 13:return 4;case 14:return 16;default:return 1;}}
 static double fn_drawicon(int argc,const char**argv){int tile;float x,y,size;Rectangle src,dst;Vector2 origin={0,0};if(argc<4)return 0;ensure_material();if(!atlas_texture.id)return 0;tile=icon_tile(atoi(argv[0]));x=(float)atof(argv[1]);y=(float)atof(argv[2]);size=(float)atof(argv[3]);src=(Rectangle){(float)(tile%16)*16.0f,(float)(tile/16)*16.0f,16.0f,16.0f};dst=(Rectangle){x,y,size,size};DrawTexturePro(atlas_texture,src,dst,origin,0.0f,WHITE);return 1;}
+
+static FILE *open_temp_exclusive(const char *path) {
+#ifdef _WIN32
+    HANDLE handle = CreateFileA(path, GENERIC_WRITE, 0, NULL, CREATE_NEW,
+                                FILE_ATTRIBUTE_NORMAL, NULL);
+    if (handle == INVALID_HANDLE_VALUE) {
+        DWORD error = GetLastError();
+        errno = (error == ERROR_FILE_EXISTS || error == ERROR_ALREADY_EXISTS)
+            ? EEXIST : EIO;
+        return NULL;
+    }
+    int fd = _open_osfhandle((intptr_t)handle, _O_BINARY | _O_WRONLY);
+    if (fd < 0) {
+        CloseHandle(handle);
+        return NULL;
+    }
+    FILE *file = _fdopen(fd, "wb");
+    if (!file) _close(fd);
+    return file;
+#else
+    return fopen(path, "wbx");
+#endif
+}
+
 /* Write a complete temporary file before replacing the previous save. */
 static double fn_saveworld(int argc,const char**argv){
     if(argc<11||!argv||!argv[0])return 0;
@@ -205,7 +234,7 @@ static double fn_saveworld(int argc,const char**argv){
     for(unsigned i=0;i<100;i++){
         int n=snprintf(temp,sizeof(temp),"%s.tmp.%u",argv[0],i);
         if(n<0||(size_t)n>=sizeof(temp))return 0;
-        f=fopen(temp,"wbx");if(f)break;
+        f=open_temp_exclusive(temp);if(f)break;
         if(errno!=EEXIST)return 0;
     }
     if(!f)return 0;

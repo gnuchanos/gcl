@@ -51,6 +51,9 @@ if(NOT "${result}" STREQUAL "0" OR NOT "${output}" STREQUAL [====[34028236692093
 ]====] OR NOT "${error}" STREQUAL "")
     message(FATAL_ERROR "wide: exit ${result}\n${output}\n${error}")
 endif()
+if(SKIP_FLOAT128)
+    message(STATUS "float128 regression skipped: Windows libquadmath runtime was not found")
+else()
 file(WRITE "${TEST_DIR}/quad.gcsf" [====[
 #native <Stdio>
 float128 identity(float128 x) { return x; }
@@ -67,4 +70,5 @@ execute_process(COMMAND "${GCL}" -run "${TEST_DIR}/quad.gcsf" RESULT_VARIABLE re
 if(NOT "${result}" STREQUAL "0" OR NOT "${output}" STREQUAL [====[1.0000000000000000000000000000000002 1.0000000000000000000000000000000002
 ]====] OR NOT "${error}" STREQUAL "")
     message(FATAL_ERROR "quad: exit ${result}\n${output}\n${error}")
+endif()
 endif()
