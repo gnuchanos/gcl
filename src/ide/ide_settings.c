@@ -182,7 +182,7 @@ static const char *settings_path(void) {
 
 int gcl_ide_settings_load(GclIdeSettings *s) {
     if (!s) return -1;
-    s->font_size = 14;
+    s->font_size = 16;
     s->theme_index = 0;
     s->syntax_highlight = 1;
     /* All heavy effects default OFF to preserve font quality (ridiculous_coding approach) */
@@ -224,8 +224,8 @@ int gcl_ide_settings_load(GclIdeSettings *s) {
     }
     fclose(f);
     if (s->theme_index < 0 || s->theme_index >= g_theme_count) s->theme_index = 0;
-    if (s->font_size < 8) s->font_size = 8;
-    if (s->font_size > 32) s->font_size = 32;
+    if (s->font_size < 12) s->font_size = 12;
+    if (s->font_size > 24) s->font_size = 24;
     if (s->shake_strength < 0) s->shake_strength = 0;
     if (s->shake_strength > 100) s->shake_strength = 100;
     if (s->particle_strength < 0) s->particle_strength = 0;

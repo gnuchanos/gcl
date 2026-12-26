@@ -65,13 +65,29 @@ jobs:
           name: gcl-template-windows-x86_64
           path: templates/windows-x86_64/
           if-no-files-found: error
+  browser:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - name: Set up Emscripten
+        uses: emscripten-core/setup-emsdk@v15
+        with:
+          version: 4.0.14
+      - name: Configure browser runtime
+        run: emcmake cmake -S . -B build -DCMAKE_BUILD_TYPE=Release -DBUILD_TESTING=OFF -DGCL_GRAPHICS=ON -DGCL_BOX3D=OFF
+      - name: Build browser runtime
+        run: cmake --build build --parallel
+      - name: Stage Browser export template
+        run: cmake --install build --prefix templates/browser-wasm32
+      - uses: actions/upload-artifact@v4
+        with:
+          name: gcl-template-browser-wasm32
+          path: templates/browser-wasm32/
+          if-no-files-found: error
   release:
     name: Release
-    # Only after BOTH builds succeeded. A release with one platform in it is
-    # worse than no release: the Linux tree would be published while the
-    # Windows build is still red, and the release would look like it covered
-    # both.
-    needs: [linux, windows]
+    # Publish only after every platform template has built successfully.
+    needs: [linux, windows, browser]
     runs-on: ubuntu-latest
     # Publishing needs write access to the repository. The default token is
     # read-only in some repositories, so it is asked for explicitly, and it is
@@ -110,6 +126,7 @@ jobs:
           ( cd artifacts/gcl-windows && zip -qr "$GITHUB_WORKSPACE/gcl-windows-$version.zip" . )
           ( cd artifacts/gcl-template-linux-x86_64 && zip -qr "$GITHUB_WORKSPACE/gcl-template-linux-x86_64-$version.zip" . )
           ( cd artifacts/gcl-template-windows-x86_64 && zip -qr "$GITHUB_WORKSPACE/gcl-template-windows-x86_64-$version.zip" . )
+          ( cd artifacts/gcl-template-browser-wasm32 && zip -qr "$GITHUB_WORKSPACE/gcl-template-browser-wasm32-$version.zip" . )
 
       # Whether this version has already been published. gh is on the runner;
       # a version that already has a release is a no-op, not an error.
@@ -124,9 +141,8 @@ jobs:
             echo "exists=false" >> "$GITHUB_OUTPUT"
           fi
 
-      # The version is not baked into any file yet, so publish only when it is
-      # new. Re-pushing the same version leaves the existing release alone
-      # rather than fighting it.
+      # Publish all assets for a new version. For an existing release, attach
+      # the browser template so adding this target does not require a version bump.
       - name: Publish the release
         if: steps.check.outputs.exists == 'false'
         uses: softprops/action-gh-release@v2
@@ -139,3 +155,10 @@ jobs:
             gcl-windows-${{ steps.version.outputs.version }}.zip
             gcl-template-linux-x86_64-${{ steps.version.outputs.version }}.zip
             gcl-template-windows-x86_64-${{ steps.version.outputs.version }}.zip
+            gcl-template-browser-wasm32-${{ steps.version.outputs.version }}.zip
+
+      - name: Add Browser template to existing release
+        if: steps.check.outputs.exists == 'true'
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        run: gh release upload "v${{ steps.version.outputs.version }}" "gcl-template-browser-wasm32-${{ steps.version.outputs.version }}.zip" --clobber

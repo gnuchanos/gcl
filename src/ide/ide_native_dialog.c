@@ -44,6 +44,27 @@ char *gcl_ide_native_dialog(int save, const char *initial_dir) {
     return NULL;
 }
 
+char *gcl_ide_native_dialog_zip(const char *initial_dir) {
+    OPENFILENAMEA ofn;
+    char file[4096] = "";
+    char dir[2048] = "";
+    if (initial_dir) snprintf(dir, sizeof(dir), "%s", initial_dir);
+    memset(&ofn, 0, sizeof(ofn));
+    ofn.lStructSize = sizeof(ofn);
+    ofn.lpstrFile = file;
+    ofn.nMaxFile = sizeof(file);
+    ofn.lpstrInitialDir = dir[0] ? dir : NULL;
+    ofn.lpstrFilter = "Template ZIP archives\0*.zip\0All files\0*.*\0\0";
+    ofn.nFilterIndex = 1;
+    ofn.lpstrTitle = "Select GCL Export Template ZIP";
+    ofn.Flags = OFN_FILEMUSTEXIST | OFN_HIDEREADONLY | OFN_PATHMUSTEXIST;
+    if (!GetOpenFileNameA(&ofn)) return NULL;
+    size_t n = strlen(file) + 1;
+    char *r = (char *)malloc(n);
+    if (r) memcpy(r, file, n);
+    return r;
+}
+
 char *gcl_ide_native_dialog_folder(char *out, size_t outsz) {
     BROWSEINFOA bi;
     memset(&bi, 0, sizeof(bi));
@@ -225,6 +246,37 @@ char *gcl_ide_native_dialog(int save, const char *initial_dir) {
         }
     }
     return NULL;
+}
+
+char *gcl_ide_native_dialog_zip(const char *initial_dir) {
+    if (has_cmd("zenity")) {
+        char filename_arg[4096];
+        snprintf(filename_arg, sizeof(filename_arg), "--filename=%s/", initial_dir ? initial_dir : ".");
+        char *args[] = { "zenity", "--file-selection", "--file-filter=GCL template ZIP | *.zip", "--file-filter=All files | *", filename_arg, NULL };
+        char *r = run_capture(args);
+        if (r && r[0]) return r;
+        free(r);
+        return NULL;
+    }
+    if (has_cmd("kdialog")) {
+        char dirname[4096];
+        snprintf(dirname, sizeof(dirname), "%s/", initial_dir ? initial_dir : ".");
+        char *args[] = { "kdialog", "--getopenfilename", dirname, "*.zip", NULL };
+        char *r = run_capture(args);
+        if (r && r[0]) return r;
+        free(r);
+        return NULL;
+    }
+    fprintf(stderr, "Enter template ZIP path (or leave empty to cancel): ");
+    fflush(stderr);
+    char line[4096];
+    if (!fgets(line, sizeof(line), stdin)) return NULL;
+    size_t n = strlen(line);
+    while (n > 0 && (line[n - 1] == '\n' || line[n - 1] == '\r')) line[--n] = '\0';
+    if (!n) return NULL;
+    char *r = (char *)malloc(n + 1);
+    if (r) memcpy(r, line, n + 1);
+    return r;
 }
 
 char *gcl_ide_native_dialog_folder(char *out, size_t outsz) {

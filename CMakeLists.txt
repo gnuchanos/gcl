@@ -206,58 +206,64 @@ if(GCL_GRAPHICS)
         target_include_directories(Box3D PRIVATE "${GCL_DEPS}/Box3D/include" "${GCL_DEPS}/Box3D/src")
         target_link_libraries(Box3D PRIVATE Raylib ${GCL_GRAPHICS_LIBS})
     endif()
-    if(EXISTS "${CMAKE_CURRENT_SOURCE_DIR}/assets/fonts/Roboto-Regular.ttf")
-        gcl_embed("${CMAKE_CURRENT_SOURCE_DIR}/assets/fonts/Roboto-Regular.ttf" gcl_embed_ui_font_ttf "${CMAKE_BINARY_DIR}/font_data.c")
-    else()
-        file(WRITE "${CMAKE_BINARY_DIR}/font_data.c"
-            "#define gcl_embed_freemono_ttf gcl_embed_ui_font_ttf\n#define gcl_embed_freemono_ttf_size gcl_embed_ui_font_ttf_size\n")
-        file(READ "${CMAKE_CURRENT_SOURCE_DIR}/src/embed_freemono.c" font_source)
-        file(APPEND "${CMAKE_BINARY_DIR}/font_data.c" "${font_source}")
-    endif()
-    add_library(ide SHARED
-    src/ide/ide_buffer.c
-    src/ide/ide_font.c
-    src/ide/ide_fs_tree.c
-    src/ide/ide_editor.c
-    src/ide/ide_clipboard.c
-    src/ide/ide_widgets.c
-    src/ide/ide_project.c
-    src/ide/ide_menu.c
-    src/ide/ide_main.c
-    src/ide/ide_new_project.c
-    src/ide/ide_proc.c
-    src/ide/ide_native_dialog.c
-    src/ide/ide_settings.c
-    src/ide/gcl_settings_panel.c
-    src/ide/gcl_lsp_scan.c
-    src/ide/ide_complete_ui.c
-    src/complete/gcl_complete.c
-    src/complete/complete_context.c
-    src/complete/complete_scope.c
-    src/complete/complete_type.c
-    src/SharedPipeline/gcl_native_types.c
-    src/complete/complete_native.c
-    src/complete/complete_native_db.c
-    src/complete/complete_project.c
-    src/complete/complete_rank.c
-    src/complete/complete_index.c
-    src/complete/complete_diag.c
-    src/build/gcbundle_reader.c
-    src/build/gcbundle_pack.c
-    src/build/gcbundle_build.c
-    src/gcl_os.c
-    src/gcl_icon.c
-        "${CMAKE_BINARY_DIR}/font_data.c" "${CMAKE_BINARY_DIR}/icon_data.c")
-    set_target_properties(ide PROPERTIES PREFIX "" LIBRARY_OUTPUT_DIRECTORY "${CMAKE_BINARY_DIR}/bin/Programs" RUNTIME_OUTPUT_DIRECTORY "${CMAKE_BINARY_DIR}/bin/Programs")
-    target_compile_definitions(ide PRIVATE RAYGUI_IMPLEMENTATION)
-    target_link_libraries(ide PRIVATE gcl_raylib_core ${GCL_GRAPHICS_LIBS})
-    file(MAKE_DIRECTORY "${CMAKE_BINARY_DIR}/bin/assets/docs")
-    foreach(asset bg.png logo.png)
-        if(EXISTS "${CMAKE_CURRENT_SOURCE_DIR}/assets/${asset}")
-            configure_file("assets/${asset}" "bin/assets/${asset}" COPYONLY)
+    # The browser export template ships only the runtime modules; the desktop
+    # IDE depends on native process and file-dialog APIs unavailable in WASM.
+    if(NOT EMSCRIPTEN)
+        if(EXISTS "${CMAKE_CURRENT_SOURCE_DIR}/assets/fonts/Roboto-Regular.ttf")
+            gcl_embed("${CMAKE_CURRENT_SOURCE_DIR}/assets/fonts/Roboto-Regular.ttf" gcl_embed_ui_font_ttf "${CMAKE_BINARY_DIR}/font_data.c")
+        else()
+            file(WRITE "${CMAKE_BINARY_DIR}/font_data.c"
+                "#define gcl_embed_freemono_ttf gcl_embed_ui_font_ttf\n#define gcl_embed_freemono_ttf_size gcl_embed_ui_font_ttf_size\n")
+            file(READ "${CMAKE_CURRENT_SOURCE_DIR}/src/embed_freemono.c" font_source)
+            file(APPEND "${CMAKE_BINARY_DIR}/font_data.c" "${font_source}")
         endif()
-    endforeach()
-    configure_file(src/ide/docs/gcl.txt bin/assets/docs/gcl.txt COPYONLY)
+        add_library(ide SHARED
+        src/ide/ide_buffer.c
+        src/ide/ide_font.c
+        src/ide/ide_fs_tree.c
+        src/ide/ide_editor.c
+        src/ide/ide_clipboard.c
+        src/ide/ide_widgets.c
+        src/ide/ide_project.c
+        src/ide/ide_export.c
+        src/ide/ide_menu.c
+        src/ide/ide_main.c
+        src/ide/ide_new_project.c
+        src/ide/ide_proc.c
+        src/ide/ide_native_dialog.c
+        src/ide/ide_settings.c
+        src/ide/gcl_settings_panel.c
+        src/ide/gcl_lsp_scan.c
+        src/ide/ide_complete_ui.c
+        src/complete/gcl_complete.c
+        src/complete/complete_context.c
+        src/complete/complete_scope.c
+        src/complete/complete_type.c
+        src/SharedPipeline/gcl_native_types.c
+        src/complete/complete_native.c
+        src/complete/complete_native_db.c
+        src/complete/complete_project.c
+        src/complete/complete_rank.c
+        src/complete/complete_index.c
+        src/complete/complete_diag.c
+        src/build/gcbundle_reader.c
+        src/build/gcbundle_pack.c
+        src/build/gcbundle_build.c
+        src/build/gcl_build.c
+        src/gcl_os.c
+        src/gcl_icon.c
+            "${CMAKE_BINARY_DIR}/font_data.c" "${CMAKE_BINARY_DIR}/icon_data.c")
+        set_target_properties(ide PROPERTIES PREFIX "" LIBRARY_OUTPUT_DIRECTORY "${CMAKE_BINARY_DIR}/bin/Programs" RUNTIME_OUTPUT_DIRECTORY "${CMAKE_BINARY_DIR}/bin/Programs")
+        target_compile_definitions(ide PRIVATE RAYGUI_IMPLEMENTATION)
+        target_link_libraries(ide PRIVATE gcl_raylib_core ${GCL_GRAPHICS_LIBS})
+        file(MAKE_DIRECTORY "${CMAKE_BINARY_DIR}/bin/assets/docs")
+        foreach(asset bg.png logo.png)
+            if(EXISTS "${CMAKE_CURRENT_SOURCE_DIR}/assets/${asset}")
+                configure_file("assets/${asset}" "bin/assets/${asset}" COPYONLY)
+            endif()
+        endforeach()
+        configure_file(src/ide/docs/gcl.txt bin/assets/docs/gcl.txt COPYONLY)
+    endif()
 endif()
 if(BUILD_TESTING)
     set(GCL_TEST_WORK "${CMAKE_BINARY_DIR}/test-work")
@@ -338,7 +344,9 @@ if(GCL_GRAPHICS)
         list(APPEND graphics_targets Box3D)
     endif()
     install(TARGETS ${graphics_targets} RUNTIME DESTINATION Library LIBRARY DESTINATION Library)
-    install(TARGETS ide RUNTIME DESTINATION Programs LIBRARY DESTINATION Programs)
+    if(TARGET ide)
+        install(TARGETS ide RUNTIME DESTINATION Programs LIBRARY DESTINATION Programs)
+    endif()
     install(FILES src/ide/docs/gcl.txt DESTINATION assets/docs)
     foreach(asset bg.png logo.png)
         if(EXISTS "${CMAKE_CURRENT_SOURCE_DIR}/assets/${asset}")

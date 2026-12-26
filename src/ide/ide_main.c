@@ -137,24 +137,32 @@ static void palette_input(Editor *ed, int w) {
     if (IsMouseButtonPressed(MOUSE_BUTTON_LEFT)) {
         Rectangle box = palette_box(w);
         Vector2 mouse = GetMousePosition();
+        int font_sz = ed->settings.font_size;
+        int header_h = font_sz + 36;
+        int row_h = font_sz + 12;
         if (mouse.x < box.x || mouse.x > box.x + box.width ||
-            mouse.y < box.y || mouse.y > box.y + 54 + n * 28) {
+            mouse.y < box.y || mouse.y > box.y + header_h + (n ? n : 1) * row_h + 6) {
             ed->palette_open = 0; return;
         }
-        int row = (int)((mouse.y - box.y - 54) / 28);
-        if (mouse.y >= box.y + 54 && row >= 0 && row < n)
+        int row = (int)((mouse.y - box.y - header_h) / row_h);
+        if (mouse.y >= box.y + header_h && row >= 0 && row < n)
             palette_execute(ed, indices[row]);
     }
 }
 
 static void palette_draw(const Editor *ed, int w, const GclIdeTheme *t) {
     Rectangle box = palette_box(w);
+    int font_sz = ed->settings.font_size;
+    int header_h = font_sz + 36;
+    int row_h = font_sz + 12;
     int indices[PALETTE_COUNT], n = palette_results(ed->palette_input, indices);
-    int height = 54 + (n ? n * 28 : 28) + 6;
+    int height = header_h + (n ? n : 1) * row_h + 6;
     DrawRectangle((int)box.x, (int)box.y, (int)box.width, height, t->popup_bg);
     DrawRectangleLinesEx((Rectangle){box.x, box.y, box.width, (float)height}, 1, t->accent);
-    DrawRectangle((int)box.x + 8, (int)box.y + 8, (int)box.width - 16, 38, t->panel_bg);
-    DrawText(">", (int)box.x + 16, (int)box.y + 17, 18, t->accent);
+    int input_h = font_sz + 20;
+    DrawRectangle((int)box.x + 8, (int)box.y + 8, (int)box.width - 16, input_h, t->panel_bg);
+    int input_y = (int)box.y + 8 + (input_h - font_sz) / 2;
+    DrawText(">", (int)box.x + 16, input_y, font_sz, t->accent);
     {
         char before_caret[128];
         size_t caret = ed->palette_caret;
@@ -162,23 +170,25 @@ static void palette_draw(const Editor *ed, int w, const GclIdeTheme *t) {
         if (caret > length) caret = length;
         memcpy(before_caret, ed->palette_input, caret);
         before_caret[caret] = 0;
-        int caret_width = MeasureText(before_caret, 18);
+        int caret_width = MeasureText(before_caret, font_sz);
         int available = (int)box.width - 54;
         int offset = caret_width > available ? caret_width - available : 0;
-        BeginScissorMode((int)box.x + 36, (int)box.y + 9, (int)box.width - 46, 36);
+        BeginScissorMode((int)box.x + 36, (int)box.y + 9, (int)box.width - 46, input_h - 2);
         DrawText(ed->palette_input[0] ? ed->palette_input : "Type a command, e.g. doc",
-                 (int)box.x + 38 - offset, (int)box.y + 17, 18,
+                 (int)box.x + 38 - offset, input_y, font_sz,
                  ed->palette_input[0] ? t->text : t->gutter);
         if (((int)(GetTime() * 2.0) % 2) == 0)
-            DrawRectangle((int)box.x + 38 + caret_width - offset, (int)box.y + 14, 2, 25, t->accent);
+            DrawRectangle((int)box.x + 38 + caret_width - offset, input_y, 2, font_sz + 2, t->accent);
         EndScissorMode();
     }
-    if (!n) DrawText("No matching commands", (int)box.x + 14, (int)box.y + 58, 16, t->gutter);
+    if (!n) DrawText("No matching commands", (int)box.x + 14,
+                     (int)box.y + header_h + (row_h - font_sz) / 2, font_sz, t->gutter);
     for (int i = 0; i < n; ++i) {
-        int y = (int)box.y + 54 + i * 28;
+        int y = (int)box.y + header_h + i * row_h;
         if (i == ed->palette_selected)
-            DrawRectangle((int)box.x + 5, y, (int)box.width - 10, 28, t->panel_bg);
-        DrawText(palette_commands[indices[i]].label, (int)box.x + 14, y + 5, 17,
+            DrawRectangle((int)box.x + 5, y, (int)box.width - 10, row_h, t->panel_bg);
+        DrawText(palette_commands[indices[i]].label, (int)box.x + 14,
+                 y + (row_h - font_sz) / 2, font_sz,
                  i == ed->palette_selected ? t->accent : t->text);
     }
 }
@@ -234,8 +244,7 @@ static void draw_empty_editor_placeholder(Editor *ed, Rectangle rect, const GclI
     }
 
     const char *msg = "HELLO GNUCHAN LANGUAGE EDUCATION PLATFORM";
-    int font_sz = ed->editor_font + 18;
-    if (font_sz > 34) font_sz = 34;
+    int font_sz = ed->settings.font_size;
     int text_w = MeasureText(msg, font_sz);
     int x = (int)(rect.x + (rect.width - text_w) * 0.5f);
     int y = (int)(rect.y + 180.0f + 40.0f);
@@ -267,11 +276,16 @@ static int key_repeat_fire(int key, double first_delay, double rate) {
     return 0;
 }
 
-static Rectangle ide_menu_button_bounds(int index) {
-    const float width = 88.0f;
+static Rectangle ide_menu_button_bounds(int index, int font_sz) {
     const float gap = 6.0f;
-    return (Rectangle){ 10.0f + (width + gap)*(float)index,
-        4.0f, width, (float)MENU_H - 8.0f };
+    float x = 10.0f;
+    float width = 0.0f;
+    for (int i = 0; i <= index && g_menu_titles[i]; ++i) {
+        width = (float)MeasureText(g_menu_titles[i], font_sz) + 16.0f;
+        if (width < 56.0f) width = 56.0f;
+        if (i < index) x += width + gap;
+    }
+    return (Rectangle){ x, 4.0f, width, (float)MENU_H - 8.0f };
 }
 
 typedef struct {
@@ -354,8 +368,7 @@ static int split_right_pane_clicked(Rectangle right_box, Rectangle left_box) {
 static void draw_pane_tabbar(Editor *ed, Rectangle bar_rect, int pane, const GclIdeTheme *t, int font_sz, int blocked) {
     Rectangle plus = { bar_rect.x + bar_rect.width - 28.0f, bar_rect.y + 2, 24, (float)(TAB_H - 4) };
     float usable_w = fmaxf(0.0f, bar_rect.width - 38.0f);
-    int tab_font = font_sz - 2;
-    if (tab_font > 18) tab_font = 18;
+    int tab_font = font_sz;
     DrawRectangleRec(plus, t->panel_bg);
     DrawRectangleLinesEx(plus, 1.0f, t->gutter);
     ui_draw_centered_label(plus, "+", t, font_sz, t->text);
@@ -834,7 +847,7 @@ int gcl_ide_run(const char *path) {
         int glyph_count = 0;
         int *glyphs = gcl_ui_font_codepoints(&glyph_count);
         Font f = LoadFontFromMemory(".ttf", gcl_embed_ui_font_ttf,
-                                    (int)gcl_embed_ui_font_ttf_size, 48,
+                                    (int)gcl_embed_ui_font_ttf_size, 96,
                                     glyphs, glyph_count);
         if (f.texture.id > 0) {
             SetTextureFilter(f.texture, TEXTURE_FILTER_BILINEAR);
@@ -941,6 +954,7 @@ int gcl_ide_run(const char *path) {
 
         if (ctrl && IsKeyPressed(KEY_R) && !ed.settings_open &&
             !ed.name_dialog_open && !ed.folder_picker_open && !ed.project_dialog_open &&
+            !ed.export_dialog_open &&
             !ed.about && !ed.help_open && !ed.warning_open) {
             ed.palette_open = !ed.palette_open;
             ed.palette_selected = 0;
@@ -950,7 +964,7 @@ int gcl_ide_run(const char *path) {
             ed.menu_open = 0;
         }
 
-        bool blocked = ed.palette_open || ed.settings_open || ed.name_dialog_open || ed.folder_picker_open || ed.project_dialog_open || ed.about || ed.menu_open || ed.help_open || ed.warning_open;
+        bool blocked = ed.palette_open || ed.settings_open || ed.name_dialog_open || ed.folder_picker_open || ed.project_dialog_open || ed.export_dialog_open || ed.about || ed.menu_open || ed.help_open || ed.warning_open;
 
         /* sidebar resizing (draggable from the right edge) */
         if (ed.sidebar_visible && !blocked) {
@@ -1013,6 +1027,8 @@ int gcl_ide_run(const char *path) {
             if (IsKeyPressed(KEY_ESCAPE)) { ed.folder_picker_open = 0; ed.active_textbox = -1; }
         } else if (ed.project_dialog_open) {
             ide_new_project_input(&ed, ctrl);
+        } else if (ed.export_dialog_open) {
+            if (IsKeyPressed(KEY_ESCAPE)) ed.export_dialog_open = 0;
         } else if (ed.help_open) {
             if (IsKeyPressed(KEY_ESCAPE)) ed.help_open = 0;
         } else if (ed.warning_open) {
@@ -1428,7 +1444,7 @@ int gcl_ide_run(const char *path) {
         DrawRectangleRec(menu_rect, t.menu_bg);
         {
             for (int i = 0; g_menu_titles[i]; i++) {
-                Rectangle r = ide_menu_button_bounds(i);
+                Rectangle r = ide_menu_button_bounds(i, font_sz);
                 bool hover = CheckCollisionPointRec(GetMousePosition(), r);
                 bool selected = ed.menu_open == i + 1;
                 DrawRectangleRec(r, selected ? t.selection :
@@ -1446,8 +1462,7 @@ int gcl_ide_run(const char *path) {
                 const char *pname = path_basename(ed.current_project);
                 Rectangle project_label = { 410.0f, 4.0f,
                     fmaxf(0.0f, (float)w - 422.0f), (float)MENU_H - 8.0f };
-                ui_draw_centered_label(project_label, pname, &t,
-                                       font_sz > 14 ? 14 : font_sz, t.text);
+                ui_draw_centered_label(project_label, pname, &t, font_sz, t.text);
             }
         }
 
@@ -1474,12 +1489,12 @@ int gcl_ide_run(const char *path) {
                 int indent = node->depth * 14;
                 if (i == ed.tree_selected) DrawRectangle((int)list_rect.x, y, (int)list_rect.width, item_h, t.selection);
                 if (node->is_dir) {
-                    if (is_expanded(&ed, node->path)) DrawText("v", (int)(list_rect.x + 4 + indent), y + 2, font_sz - 2, t.text);
-                    else DrawText(">", (int)(list_rect.x + 4 + indent), y + 2, font_sz - 2, t.text);
-                    DrawText(bn, (int)(list_rect.x + 18 + indent), y + 2, font_sz - 2, t.text);
+                    if (is_expanded(&ed, node->path)) DrawText("v", (int)(list_rect.x + 4 + indent), y + 2, font_sz, t.text);
+                    else DrawText(">", (int)(list_rect.x + 4 + indent), y + 2, font_sz, t.text);
+                    DrawText(bn, (int)(list_rect.x + 18 + indent), y + 2, font_sz, t.text);
                 } else {
                     DrawRectangle((int)(list_rect.x + 4 + indent), y + 6, 8, 6, t.accent);
-                    DrawText(bn, (int)(list_rect.x + 18 + indent), y + 2, font_sz - 2, i == ed.tree_selected ? WHITE : t.text);
+                    DrawText(bn, (int)(list_rect.x + 18 + indent), y + 2, font_sz, i == ed.tree_selected ? WHITE : t.text);
                 }
             }
             EndScissorMode();
@@ -1559,7 +1574,7 @@ int gcl_ide_run(const char *path) {
                     Rectangle it = { (float)mxm, (float)y, (float)iw, (float)ih };
                     bool hover = CheckCollisionPointRec(GetMousePosition(), it);
                     if (hover && ed.ctx_item == i) DrawRectangle(mxm, y, iw, ih, t.accent);
-                    DrawText(items[i], mxm + 6, y + 4, font_sz - 2, hover ? WHITE : t.text);
+                    DrawText(items[i], mxm + 6, y + 4, font_sz, hover ? WHITE : t.text);
                 }
             }
         }
@@ -1610,9 +1625,8 @@ int gcl_ide_run(const char *path) {
                 float content_w = 0.0f;
                 float max_scroll;
                 float tx;
-                int tab_font = font_sz - 2;
+                int tab_font = font_sz;
                 int i;
-                if (tab_font > 18) tab_font = 18;
                 for (i = 0; i < ed.tab_count; ++i) {
                     const char *name = ed.tabs[i].path ? path_basename(ed.tabs[i].path) : "untitled";
                     content_w += (float)(MeasureText(name, tab_font) + 36) + 4.0f;
@@ -1702,7 +1716,7 @@ int gcl_ide_run(const char *path) {
                    (double)popup_area.x, (double)popup_area.y,
                    (double)popup_area.width, (double)popup_area.height);
         }
-        ide_complete_ui_draw(&ed, popup_area, ed.editor_font, &t);
+        ide_complete_ui_draw(&ed, popup_area, font_sz, &t);
 
         /* name dialog (New File / New Directory / Rename) — modal drawing.
            NOTE: input handling exists (lines 299-302) but there was NO drawing code.
@@ -1722,8 +1736,14 @@ int gcl_ide_run(const char *path) {
             Rectangle nd_tb = { (float)(dx + 16), (float)(dy + 44), (float)(dw - 32), 30 };
             ui_label_textbox(nd_tb, ed.name_dialog_input, sizeof(ed.name_dialog_input),
                              ed.active_textbox == 1, &ed.text_caret_name, &ed.text_sel_name, &t, font_sz);
-            Rectangle nd_ok = { (float)(dx + dw - 160), (float)(dy + dh - 48), 66, 30 };
-            Rectangle nd_cc = { (float)(dx + dw - 86), (float)(dy + dh - 48), 66, 30 };
+            int dialog_button_h = font_sz + 12;
+            int nd_ok_w = MeasureText("OK", font_sz) + 24;
+            int nd_cc_w = MeasureText("Cancel", font_sz) + 24;
+            int dialog_button_y = dy + dh - dialog_button_h - 12;
+            Rectangle nd_ok = { (float)(dx + dw - 16 - nd_cc_w - 8 - nd_ok_w),
+                                (float)dialog_button_y, (float)nd_ok_w, (float)dialog_button_h };
+            Rectangle nd_cc = { (float)(dx + dw - 16 - nd_cc_w),
+                                (float)dialog_button_y, (float)nd_cc_w, (float)dialog_button_h };
             if (ui_button(nd_ok, "OK", &t, font_sz)) {
                 run_name_dialog(&ed);
             }
@@ -1737,6 +1757,7 @@ int gcl_ide_run(const char *path) {
         /* settings / about modals — because `blocked=true`, the editor is not drawn;
            without these panels the screen would stay black. */
         if (ed.project_dialog_open) ide_new_project_draw(&ed, w, h, font_sz, &t);
+        if (ed.export_dialog_open) ide_export_draw(&ed, w, h, font_sz, &t);
         if (ed.settings_open) gcl_settings_panel_draw(&ed, w, h, font_sz, &t);
         if (ed.about) draw_about_panel(&ed, w, h, font_sz, &t);
         /* Help penceresi: `ed.help_open` yalnizca BAYRAK olarak vardi.
@@ -1750,7 +1771,7 @@ int gcl_ide_run(const char *path) {
         if (ed.output_visible && !blocked) {
             DrawRectangleRec(output_rect, t.popup_bg);
             DrawRectangleLinesEx(output_rect, 1.0f, t.accent);
-            DrawText("Output", (int)(output_rect.x + 8), (int)(output_rect.y + 4), font_sz - 2, t.accent);
+            DrawText("Output", (int)(output_rect.x + 8), (int)(output_rect.y + 4), font_sz, t.accent);
             BeginScissorMode((int)output_rect.x, (int)output_rect.y + 22,
                 (int)fmaxf(0.0f, output_rect.width - 10.0f),
                 (int)output_rect.height - 22);
@@ -1812,17 +1833,17 @@ int gcl_ide_run(const char *path) {
         char status[2300];
         if (ed.running) {
             const char *step_msg = ed.status_msg[0] ? ed.status_msg : "Running...";
-            DrawText(step_msg, (int)(status_rect.x + 8), (int)(status_rect.y + 6), font_sz - 2, t.accent);
+            DrawText(step_msg, (int)(status_rect.x + 8), (int)(status_rect.y + 6), font_sz, t.accent);
         } else {
             snprintf(status, sizeof(status), "GCL IDE | %s", ed.tab_count > 0 && ed.active_tab >= 0 ? (ed.tabs[ed.active_tab].path ? path_basename(ed.tabs[ed.active_tab].path) : "untitled") : "No file open");
-            DrawText(status, (int)(status_rect.x + 8), (int)(status_rect.y + 6), font_sz - 2, t.text);
+            DrawText(status, (int)(status_rect.x + 8), (int)(status_rect.y + 6), font_sz, t.text);
         }
 
         /* menu popup on top */
         if (ed.menu_open) {
             int mi = ed.menu_open - 1;
             int n = menu_item_count(mi);
-            Rectangle menu_anchor = ide_menu_button_bounds(mi);
+            Rectangle menu_anchor = ide_menu_button_bounds(mi, font_sz);
             float menux = menu_anchor.x;
             int pw = 190;
             for (int i = 0; i < n; i++) {

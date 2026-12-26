@@ -95,16 +95,16 @@ static void complete_draw_detail(const LspSymbol *s, int px, int py, int pw,
         if (name_end_in_line < ll) {
             memcpy(part, lines[i], name_end_in_line);
             part[name_end_in_line] = '\0';
-            if (part[0]) DrawText(part, px + 8, y, efont - 1, t->accent);
+            if (part[0]) DrawText(part, px + 8, y, efont, t->accent);
             DrawText(lines[i] + name_end_in_line,
-                     px + 8 + MeasureText(part, efont - 1), y, efont - 1, t->text);
+                     px + 8 + MeasureText(part, efont), y, efont, t->text);
         } else {
-            DrawText(lines[i], px + 8, y, efont - 1, t->accent);
+            DrawText(lines[i], px + 8, y, efont, t->accent);
         }
         y += line_h;
     }
     if (s->detail && s->detail[0]) {
-        DrawText(s->detail, px + 8, y, efont - 2, t->gutter);
+        DrawText(s->detail, px + 8, y, efont, t->gutter);
     }
     if (out_h) *out_h = h;
 }
@@ -153,7 +153,7 @@ static int complete_draw_signature_help(Editor *ed, int px, int py, int max_w,
     if (gs < pstart) gs = pstart;
     if (ge < gs) ge = gs;
 
-    int tw = MeasureText(full, efont - 1);
+    int tw = MeasureText(full, efont);
     int box_w = tw + 16;
     int box_h = efont + 10;
     if (box_w > max_w) box_w = max_w;
@@ -181,10 +181,10 @@ static int complete_draw_signature_help(Editor *ed, int px, int py, int max_w,
     memcpy(seg_c, full + gs, n_c); seg_c[n_c] = '\0';
     memcpy(seg_d, full + ge, n_d); seg_d[n_d] = '\0';
 
-    if (seg_a[0]) { DrawText(seg_a, x, ty, efont - 1, t->accent); x += MeasureText(seg_a, efont - 1); }
-    if (seg_b[0]) { DrawText(seg_b, x, ty, efont - 1, t->text);   x += MeasureText(seg_b, efont - 1); }
-    if (seg_c[0]) { DrawText(seg_c, x, ty, efont - 1, t->accent); x += MeasureText(seg_c, efont - 1); }
-    if (seg_d[0]) { DrawText(seg_d, x, ty, efont - 1, t->text); }
+    if (seg_a[0]) { DrawText(seg_a, x, ty, efont, t->accent); x += MeasureText(seg_a, efont); }
+    if (seg_b[0]) { DrawText(seg_b, x, ty, efont, t->text);   x += MeasureText(seg_b, efont); }
+    if (seg_c[0]) { DrawText(seg_c, x, ty, efont, t->accent); x += MeasureText(seg_c, efont); }
+    if (seg_d[0]) { DrawText(seg_d, x, ty, efont, t->text); }
     return box_h;
 }
 
@@ -195,7 +195,7 @@ static int complete_draw_diagnostic(Editor *ed, int px, int py, int max_w,
                                     int efont, const GclIdeTheme *t) {
     if (!ed->completion_have_diag || !ed->completion_diag[0]) return 0;
 
-    int tw = MeasureText(ed->completion_diag, efont - 1);
+    int tw = MeasureText(ed->completion_diag, efont);
     int box_w = tw + 24;
     int box_h = efont + 10;
     if (box_w > max_w) box_w = max_w;
@@ -204,7 +204,7 @@ static int complete_draw_diagnostic(Editor *ed, int px, int py, int max_w,
     DrawRectangle(px, py, box_w, box_h, t->popup_bg);
     DrawRectangleLinesEx((Rectangle){ (float)px, (float)py, (float)box_w, (float)box_h },
                          1.0f, t->error);
-    DrawText(ed->completion_diag, px + 8, py + 5, efont - 1, t->error);
+    DrawText(ed->completion_diag, px + 8, py + 5, efont, t->error);
     return box_h;
 }
 
@@ -235,6 +235,10 @@ void ide_complete_ui_draw(Editor *ed, Rectangle editor_rect, int efont,
         int px = anchor_x;
         int py = row_line_y + LINE_H;
         int pw = 280, ph = 28;
+        int row_height = efont + 8;
+        int max_rows = 196 / row_height;
+        if (max_rows < 1) max_rows = 1;
+        if (max_rows > 10) max_rows = 10;
 
         if (ed->completion_no_match) {
             pw = MeasureText(ed->completion_message, efont) + 24;
@@ -247,8 +251,9 @@ void ide_complete_ui_draw(Editor *ed, Rectangle editor_rect, int efont,
                 if (lw > widest) widest = lw;
             }
             pw = widest > 280 ? widest : 280;
-            ph = ed->completion_count * 20 + 4;
-            if (ph > 200) ph = 200;
+            int visible_rows = ed->completion_count < max_rows
+                ? ed->completion_count : max_rows;
+            ph = visible_rows * row_height + 4;
         }
 
         /* Secili ogenin imza/detay paneli popup'in altina eklenir — tasma
@@ -291,23 +296,26 @@ void ide_complete_ui_draw(Editor *ed, Rectangle editor_rect, int efont,
             DrawText(ed->completion_message, px + 8, py + 4, efont, t->error);
         } else {
             int start = 0;
-            if (ed->completion_selected >= 10) start = ed->completion_selected - 9;
-            for (int i = start; i < ed->completion_count && i < start + 10; i++) {
-                int y = py + 2 + (i - start) * 20;
+            if (ed->completion_selected >= max_rows)
+                start = ed->completion_selected - max_rows + 1;
+            for (int i = start; i < ed->completion_count && i < start + max_rows; i++) {
+                int y = py + 2 + (i - start) * row_height;
                 bool sel = (i == ed->completion_selected);
-                if (sel) DrawRectangle(px + 1, y, pw - 2, 20, t->selection);
+                if (sel) DrawRectangle(px + 1, y, pw - 2, row_height, t->selection);
 
                 LspKind k = ed->completions[i].kind;
                 Color icon_col = sel ? WHITE : t->accent;
-                complete_draw_kind_icon(k, px + 5, y + 5, 10, icon_col);
+                int icon_size = efont < 14 ? efont : 14;
+                complete_draw_kind_icon(k, px + 5, y + (row_height - icon_size) / 2,
+                                        icon_size, icon_col);
 
                 const char *lb = ed->completions[i].name ? ed->completions[i].name : "";
                 const char *dt = ed->completions[i].detail ? ed->completions[i].detail : "";
-                DrawText(lb, px + 22, y + 2, efont - 1, sel ? WHITE : t->text);
+                DrawText(lb, px + 22, y + (row_height - efont) / 2, efont, sel ? WHITE : t->text);
                 if (dt[0]) {
-                    int dw = MeasureText(dt, efont - 2);
-                    if (px + 22 + MeasureText(lb, efont - 1) + 8 < px + pw - dw - 8)
-                        DrawText(dt, px + pw - dw - 8, y + 4, efont - 2, t->gutter);
+                    int dw = MeasureText(dt, efont);
+                    if (px + 22 + MeasureText(lb, efont) + 8 < px + pw - dw - 8)
+                        DrawText(dt, px + pw - dw - 8, y + (row_height - efont) / 2, efont, t->gutter);
                 }
             }
         }

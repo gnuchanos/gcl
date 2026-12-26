@@ -352,6 +352,22 @@ int gcl_export_project(const GclExportRequest *request,
         return build_error(error, error_size, "set GCL_EXPORT_TEMPLATES_DIR or pass --templates");
     if (path_join(template_dir, sizeof(template_dir), templates, preset.template_name) != 0)
         return build_error(error, error_size, "export template path is too long");
+    /* Also accept a template leaf directory directly. This lets IDEs select a
+       downloaded `Downloads/windows` folder without forcing users to rename or
+       rearrange the archive contents. The normal template-root layout remains
+       preferred when it exists. */
+    {
+        char probe[GCL_BUILD_PATH_MAX];
+        const char *probe_name = browser_export ? "index.html" : exe_name;
+        FILE *probe_file = NULL;
+        if (path_join(probe, sizeof(probe), template_dir, probe_name) == 0)
+            probe_file = fopen(probe, "rb");
+        if (probe_file) {
+            fclose(probe_file);
+        } else {
+            snprintf(template_dir, sizeof(template_dir), "%s", templates);
+        }
+    }
     if (browser_export) {
         const char *browser_files[] = { "index.html", "gcl.js", "gcl.wasm" };
         for (int i = 0; i < 3; i++) {

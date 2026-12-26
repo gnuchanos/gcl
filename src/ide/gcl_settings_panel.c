@@ -8,7 +8,7 @@
    --------------------------------------------- */
 static int g_open = 0;
 static int g_tab = 0;               /* 0=Editor, 1=Effects, 2=Theme */
-static int g_font_scratch = 14;
+static int g_font_scratch = 16;
 static int g_theme_scratch = 0;
 static int g_theme_dd_open = 0;
 static float g_content_scroll = 0.0f;
@@ -223,7 +223,7 @@ void gcl_settings_panel_draw(Editor *ed, int w, int h, int font_sz, GclIdeTheme 
 
     if (g_tab == 0) {
         /* Editor */
-        slider_row(cx, cy, cw2, "Font Size", &g_font_scratch, 8, 32, t, font_sz);
+        slider_row(cx, cy, cw2, "Font Size", &g_font_scratch, 12, 24, t, font_sz);
         int y = cy + 54;
         check_row(cx, y, "Syntax Highlight", &ed->settings.syntax_highlight, t, font_sz); y += 34;
         check_row(cx, y, "Blink Cursor",     &ed->settings.blink_cursor,     t, font_sz); y += 34;
@@ -333,10 +333,10 @@ void draw_about_panel(Editor *ed, int w, int h, int font_sz, GclIdeTheme *t) {
                      "About", t, font_sz);
     int x = dx + 20;
     int yy = dy + 52;
-    DrawText("GCL IDE", x, yy, font_sz + 2, t->accent);
-    yy += 32;
-    DrawText("GnuchanOS - GCL Language", x, yy, font_sz - 2, t->text);
-    yy += 26;
+    DrawText("GCL IDE", x, yy, font_sz, t->accent);
+    yy += font_sz + 8;
+    DrawText("GnuchanOS - GCL Language", x, yy, font_sz, t->text);
+    yy += font_sz + 6;
 
     /* TANIM METNI — raygui ile SARMALI çizilir.
        Düz `DrawText` ile bu paragrafı çizmek, pencere genişliğini aşan tek

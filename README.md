@@ -766,6 +766,12 @@ platform, use -export with a named preset from export_presets.cfg. Each preset
 selects a prebuilt export template containing that target's GCL executable and
 Library modules.
 
+In the IDE, open **Project → Build Project** to select a separate ZIP and
+export action for Linux, Windows and Browser. The GitHub release includes
+`gcl-template-browser-wasm32-<version>.zip` alongside the Linux and Windows
+templates. Choose the matching ZIP in that platform's row; the IDE extracts it
+to a temporary GCL export folder before exporting the project.
+
     gcl -export project --list-presets
     gcl -export project --preset linux-x86_64 --templates templates
 

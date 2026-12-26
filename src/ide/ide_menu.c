@@ -189,9 +189,8 @@ void menu_action_run(Editor *ed, MenuAction a) {
             }
             break;
         case MACT_BUILD_PROJECT:
-            if (ed->current_project[0]) {
-                editor_build_project(ed);
-            } else {
+            if (ed->current_project[0]) ide_export_open(ed);
+            else {
                 snprintf(ed->warning_msg, sizeof(ed->warning_msg),
                          "No project opened. Open a project (project.gcdata) first.");
                 ed->warning_open = 1;

@@ -112,19 +112,17 @@ void textbox_process(char *buf, size_t bufsz, size_t *caret, size_t *sel) {
 
 void ui_draw_centered_label(Rectangle r, const char *label,
                             const GclIdeTheme *t, int font_sz, Color color) {
-    int fitted = font_sz;
     int available = (int)r.width - 16;
     int text_w;
+    int x;
     if (!label || !label[0] || available <= 0) return;
-    if (fitted < 8) fitted = 8;
-    text_w = MeasureText(label, fitted);
-    while (text_w > available && fitted > 8) {
-        fitted--;
-        text_w = MeasureText(label, fitted);
-    }
-    DrawText(label,
-        (int)(r.x + (r.width - (float)text_w) * 0.5f),
-        (int)(r.y + (r.height - (float)fitted) * 0.5f), fitted, color);
+    text_w = MeasureText(label, font_sz);
+    x = text_w <= available
+        ? (int)(r.x + (r.width - (float)text_w) * 0.5f)
+        : (int)r.x + 8;
+    BeginScissorMode((int)r.x + 4, (int)r.y, (int)r.width - 8, (int)r.height);
+    DrawText(label, x, (int)(r.y + (r.height - (float)font_sz) * 0.5f), font_sz, color);
+    EndScissorMode();
     (void)t;
 }
 

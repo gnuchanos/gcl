@@ -326,6 +326,13 @@ typedef struct Editor {
     /* Project sekmesi */
     char current_project[2048];
     int project_dialog_open;      /* New Project: proje adı girilecek */
+    int export_dialog_open;
+    int export_target;             /* 0 Linux, 1 Windows, 2 Browser */
+    char export_template_dir[4096];
+    char export_template_zip[3][4096];
+    char export_status[512];
+    size_t export_path_caret;
+    size_t export_path_sel;
     char project_name_input[256];
     size_t text_caret_projname;
     size_t text_sel_projname;
@@ -507,6 +514,8 @@ void editor_run_project(Editor *ed);
 void run_project_dialog(Editor *ed);
 void editor_build_project(Editor *ed);
 void editor_build_poll(Editor *ed);
+void ide_export_open(Editor *ed);
+void ide_export_draw(Editor *ed, int w, int h, int font_sz, const GclIdeTheme *t);
 
 /* New Project panel (ide_new_project.c) */
 void ide_new_project_open(Editor *ed);
@@ -517,6 +526,7 @@ void menu_action_run(Editor *ed, MenuAction a);
 
 /* native dialog (ide_native_dialog.c) */
 char *gcl_ide_native_dialog(int save, const char *initial_dir);
+char *gcl_ide_native_dialog_zip(const char *initial_dir);
 char *gcl_ide_native_dialog_folder(char *out, size_t outsz);
 
 /* IDE ana döngü */
