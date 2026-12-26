@@ -7,7 +7,7 @@
 
 #include <stddef.h>
 
-/* Runs the source. Success: 0, error: -1.
+/* Runs the source. Returns the program exit code, or -1 on interpreter failure.
 
    `file_name` is the path shown in a diagnostic header
    (`file:line:col: severity: message [CODE]`); NULL means "no name", which the

@@ -8,7 +8,7 @@
 /* ---------------------------------------------------------------------------
    New Project panel — English-only, compact, theme-aware.
    Panel auto-sizes to fit content; no text overflows the panel.
-   GCL core is always present; Lua & Python are independent toggles.
+   GCL projects can optionally include Raylib.
    ------------------------------------------------------------------------- */
 
 #define NPD_PAD 16
@@ -32,6 +32,7 @@ static void npd_sync_raygui_style(const GclIdeTheme *t, int font_sz) {
     GuiSetStyle(BUTTON,  BORDER_COLOR_NORMAL,  ColorToInt(t->accent));
     GuiSetStyle(BUTTON,  BORDER_COLOR_FOCUSED, ColorToInt(t->accent));
     GuiSetStyle(BUTTON,  BORDER_COLOR_PRESSED, ColorToInt(t->accent));
+    GuiSetStyle(BUTTON,  TEXT_ALIGNMENT,       TEXT_ALIGN_CENTER);
     GuiSetStyle(BUTTON,  BASE_COLOR_NORMAL,    ColorToInt(t->panel_bg));
     GuiSetStyle(BUTTON,  BASE_COLOR_FOCUSED,   ColorToInt(t->selection));
     GuiSetStyle(BUTTON,  BASE_COLOR_PRESSED,   ColorToInt(t->accent));
@@ -63,16 +64,9 @@ static void npd_sync_raygui_style(const GclIdeTheme *t, int font_sz) {
 void ide_new_project_open(Editor *ed) {
     ed->project_dialog_open = 1;
     ed->project_name_input[0] = '\0';
-    ed->new_project_engine_project = 0;
     ed->new_project_gcl_scene = 0;
     ed->new_project_gcl_raylib = 0;
-    ed->new_project_lua_scene = 0;
-    ed->new_project_python_scene = 0;
     ed->new_project_scroll = 0;
-    ed->new_project_open_lua = 0;
-    ed->new_project_open_luaraylib = 0;
-    ed->new_project_open_python = 0;
-    ed->new_project_open_pyraylib = 0;
     if (!ed->new_project_path[0]) {
         if (ed->current_project[0]) snprintf(ed->new_project_path, sizeof(ed->new_project_path), "%s", ed->current_project);
         else snprintf(ed->new_project_path, sizeof(ed->new_project_path), "%s", ed->cwd);
@@ -151,11 +145,11 @@ void ide_new_project_draw(Editor *ed, int w, int h, int font_sz, const GclIdeThe
         + (lbl_h + 6 + tb_h + 14)     /* Location */
         + 62                          /* Project type */
         + (box_h + 8)                 /* GCL Core */
-        + (box_h + 8)                 /* Lua */
-        + (box_h + 12)                /* Python */
         + 8 + 30 + 8;                 /* OK/Cancel */
 
     int NPD_W = 460;
+    if (NPD_W > w - 40) NPD_W = w - 40;
+    if (NPD_W < 320) NPD_W = 320;
     int NPD_H = content_h;
     int max_panel_h = h - 40;
     if (max_panel_h < 200) max_panel_h = 200;
@@ -181,7 +175,8 @@ void ide_new_project_draw(Editor *ed, int w, int h, int font_sz, const GclIdeThe
     if (ed->new_project_scroll < 0) ed->new_project_scroll = 0;
 
     /* Scroll with the mouse wheel */
-    Rectangle scroll_area = { (float)cx, (float)content_top, (float)cw, (float)avail_h };
+    Rectangle scroll_area = { (float)cx, (float)content_top,
+        (float)cw - 10.0f, (float)avail_h };
     if (CheckCollisionPointRec(GetMousePosition(), scroll_area)) {
         float mw = GetMouseWheelMove();
         if (mw != 0) {
@@ -192,7 +187,7 @@ void ide_new_project_draw(Editor *ed, int w, int h, int font_sz, const GclIdeThe
     }
 
     /* Content area — clip with scissor, offset with y */
-    BeginScissorMode(cx, content_top, cw, avail_h);
+    BeginScissorMode(cx, content_top, cw - 10, avail_h);
     int y = content_top - ed->new_project_scroll;
 
     /* ---- Name ---- */
@@ -230,35 +225,9 @@ void ide_new_project_draw(Editor *ed, int w, int h, int font_sz, const GclIdeThe
     }
     y += tb_h + 14;
 
-    /* ---- Project type ---- */
-    GuiGroupBox((Rectangle){ (float)cx, (float)y, (float)cw, 54.0f },
-                "Project Type");
+    /* ---- GCL and Raylib ---- */
     {
-        int button_gap = 8;
-        int button_width = (cw - 20 - button_gap) / 2;
-        Rectangle core_bounds = {
-            (float)(cx + 10), (float)(y + 20), (float)button_width, 28.0f
-        };
-        Rectangle engine_bounds = {
-            core_bounds.x + core_bounds.width + (float)button_gap,
-            core_bounds.y, (float)button_width, 28.0f
-        };
-        int engine_project = ed->new_project_engine_project;
-        if (ui_button(core_bounds, "GCL Core", t, fs))
-            ed->new_project_engine_project = 0;
-        if (ui_button(engine_bounds, "GCL Engine", t, fs))
-            ed->new_project_engine_project = 1;
-        if (engine_project) {
-            DrawRectangleLinesEx(engine_bounds, 2.0f, t->accent);
-        } else {
-            DrawRectangleLinesEx(core_bounds, 2.0f, t->accent);
-        }
-    }
-    y += 62;
-
-    /* ---- GCL Core ---- */
-    if (!ed->new_project_engine_project) {
-      GuiGroupBox((Rectangle){ (float)cx, (float)y, (float)cw, (float)box_h }, "GCL Core");
+      GuiGroupBox((Rectangle){ (float)cx, (float)y, (float)cw, (float)box_h }, "GCL / Raylib");
       {
         int gx = cx + 10;
         int gy = y + 22;
@@ -276,66 +245,18 @@ void ide_new_project_draw(Editor *ed, int w, int h, int font_sz, const GclIdeThe
         }
       }
       y += box_h + 8;
-    } else {
-        GuiGroupBox((Rectangle){ (float)cx, (float)y, (float)cw, 54.0f },
-                    "GCL Engine");
-        DrawText("Scene editing runs in gcl-engine; Raylib templates are disabled.",
-                 cx + 10, y + 23, fs - 2, t->text);
-        y += 62;
     }
 
-    /* ---- Embedded Lua ---- */
-    GuiGroupBox((Rectangle){ (float)cx, (float)y, (float)cw, (float)box_h }, "Embedded Lua");
-    {
-        int gx = cx + 10;
-        int gy = y + 22;
-        bool lua_on = (ed->new_project_open_lua != 0);
-        bool new_on = lua_on;
-        int tw = MeasureText("Enable", fs) + 20;
-        if (GuiToggle((Rectangle){ (float)gx, (float)gy, (float)tw, 28 }, "Enable", &new_on)) {
-            ed->new_project_open_lua = new_on ? 1 : 0;
-        }
-        lua_on = ed->new_project_open_lua;
-        const char *state = lua_on ? "Enabled" : "Disabled";
-        DrawText(state, gx + tw + 8, gy + 6, fs, lua_on ? t->accent : t->gutter);
-        if (lua_on && !ed->new_project_engine_project) {
-            npd_scene_buttons(ed, gx + tw + 90, gy, &ed->new_project_lua_scene, t, fs);
-        }
-    }
-    y += box_h + 8;
-
-    /* ---- Embedded Python ---- */
-    GuiGroupBox((Rectangle){ (float)cx, (float)y, (float)cw, (float)box_h }, "Embedded Python");
-    {
-        int gx = cx + 10;
-        int gy = y + 22;
-        bool py_on = (ed->new_project_open_python != 0);
-        bool new_on = py_on;
-        int tw = MeasureText("Enable", fs) + 20;
-        if (GuiToggle((Rectangle){ (float)gx, (float)gy, (float)tw, 28 }, "Enable", &new_on)) {
-            ed->new_project_open_python = new_on ? 1 : 0;
-        }
-        py_on = ed->new_project_open_python;
-        const char *state = py_on ? "Enabled" : "Disabled";
-        DrawText(state, gx + tw + 8, gy + 6, fs, py_on ? t->accent : t->gutter);
-        if (py_on && !ed->new_project_engine_project) {
-            npd_scene_buttons(ed, gx + tw + 90, gy, &ed->new_project_python_scene, t, fs);
-        }
-    }
-    y += box_h + 12;
     EndScissorMode();
 
-    /* Draw scrollbar */
-    if (max_scroll > 0) {
-        int sbw = 6;
-        int sby = content_top;
-        int sbh = avail_h;
-        float frac = (float)avail_h / (float)total_content;
-        float bar_h = frac * sbh;
-        if (bar_h < 20) bar_h = 20;
-        float bar_y = sby + (sbh - bar_h) * ((float)ed->new_project_scroll / (float)max_scroll);
-        DrawRectangle(cx + cw - sbw, sby, sbw, sbh, t->popup_bg);
-        DrawRectangle(cx + cw - sbw, (int)bar_y, sbw, (int)bar_h, t->accent);
+    /* Same proportional, draggable scrollbar used by the Explorer and output. */
+    {
+        float scroll = (float)ed->new_project_scroll;
+        Rectangle track = { (float)(cx + cw - 7), (float)content_top,
+            6.0f, (float)avail_h };
+        ui_vertical_scrollbar(track, (float)total_content, (float)avail_h,
+            &scroll, &ed->new_project_scroll_dragging, 0, t);
+        ed->new_project_scroll = (int)roundf(scroll);
     }
 
     /* ---- OK / Cancel — always visible, fixed at the bottom of the panel.

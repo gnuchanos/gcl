@@ -1,0 +1,12 @@
+#native <Stdio>
+
+#define ADD(a, b) ((a) + (b))
+#define SQUARE(x) ((x) * (x))
+
+int main() {
+    Stdio.printf("add: {}\n", ADD(3, 4));
+
+    Stdio.printf("square: {}\n", SQUARE(5));
+
+    return 0;
+}

@@ -17,6 +17,9 @@
 #include <stdlib.h>
 #include <string.h>
 #include <ctype.h>
+#include <math.h>
+#include <limits.h>
+#include <stdint.h>
 
 #ifdef _WIN32
 #include <windows.h>
@@ -26,6 +29,9 @@
 #define MAX_MACRO_PARAMS 16
 #define MAX_MACRO_ARGS 16
 #define MAX_INCLUDES 32
+#define MAX_MODULES 8
+#define MAX_EXTERN_DLLS 16
+#define MAX_EXTERN_REGS 64
 /* B20: #include recursion guard. pp_process() recurses on #include; a file that
    includes itself (or a cyclic include) previously overflowed the native C
    stack (exit 0xC00000FD). Depth is limited here and the offending file is
@@ -134,9 +140,6 @@ static int file_has_pragma_once(const char *src) {
 }
 #define MAX_LINE 4096
 #define MAX_NATIVE 32
-#define MAX_MODULES 8
-#define MAX_EXTERN_DLLS 16
-#define MAX_EXTERN_REGS 64
 
 typedef struct {
     char *name;
@@ -150,6 +153,7 @@ typedef struct {
 typedef struct {
     int active;
     int any_taken;
+    int else_seen;
 } CondFrame;
 
 typedef struct {
@@ -157,6 +161,10 @@ typedef struct {
     int macro_count;
     char *include_dirs[MAX_INCLUDES];
     int include_dir_count;
+    const char *native_modules[MAX_MODULES];
+    const char *extern_dlls[MAX_EXTERN_DLLS];
+    const char *extern_regs[MAX_EXTERN_REGS];
+    int native_count, extern_dll_count, extern_reg_count;
 } Preproc;
 
 static void pp_init(Preproc *pp, const char *base_dir) {
@@ -183,6 +191,9 @@ static void pp_free(Preproc *pp) {
     for (int i = 0; i < pp->include_dir_count; i++) {
         free(pp->include_dirs[i]);
     }
+    for (int i = 0; i < pp->native_count; i++) free((char *)pp->native_modules[i]);
+    for (int i = 0; i < pp->extern_dll_count; i++) free((char *)pp->extern_dlls[i]);
+    for (int i = 0; i < pp->extern_reg_count; i++) free((char *)pp->extern_regs[i]);
     pp->macro_count = 0;
     pp->include_dir_count = 0;
 }
@@ -495,11 +506,16 @@ static char *read_text_file(const char *path) {
     if (!f) return NULL;
     if (fseek(f, 0, SEEK_END) != 0) { fclose(f); return NULL; }
     long sz = ftell(f);
+    if (sz < 0 || (unsigned long long)sz >= (unsigned long long)SIZE_MAX) {
+        fclose(f);
+        return NULL;
+    }
     rewind(f);
     char *buf = (char *)malloc((size_t)sz + 1);
     if (!buf) { fclose(f); return NULL; }
     size_t rd = fread(buf, 1, (size_t)sz, f);
     fclose(f);
+    if (rd != (size_t)sz) { free(buf); return NULL; }
     buf[rd] = '\0';
     return buf;
 }
@@ -534,6 +550,8 @@ typedef struct {
     Preproc *pp;
     const char *p;
     int err;
+    unsigned depth;
+    unsigned skip;
 } CondParse;
 
 static void cond_skip_ws(CondParse *c) {
@@ -555,7 +573,16 @@ static double cond_parse_primary(CondParse *c) {
     if (*c->p == '!') { c->p++; return !cond_parse_expr(c, 12); }
     if (*c->p == '-') { c->p++; return -cond_parse_expr(c, 12); }
     if (*c->p == '+') { c->p++; return cond_parse_expr(c, 12); }
-    if (*c->p == '~') { c->p++; return ~(long)cond_parse_expr(c, 12); }
+    if (*c->p == '~') {
+        c->p++;
+        double v = cond_parse_expr(c, 12);
+        if (c->skip) return 0;
+        if (!isfinite(v) || v < (double)LONG_MIN || v >= (double)LONG_MAX) {
+            c->err = 1;
+            return 0;
+        }
+        return (double)~(long)v;
+    }
     if (isalpha((unsigned char)*c->p) || *c->p == '_') {
         const char *st = c->p;
         char word[512];
@@ -610,7 +637,8 @@ static int cond_binop_prec(const char *op) {
     return 0;
 }
 
-static double cond_apply_binop(const char *op, double a, double b) {
+static double cond_apply_binop(CondParse *c, const char *op, double a, double b) {
+    if (c->skip) return 0;
     if (strcmp(op, "||") == 0) return (a != 0 || b != 0) ? 1 : 0;
     if (strcmp(op, "&&") == 0) return (a != 0 && b != 0) ? 1 : 0;
     if (strcmp(op, "==") == 0) return a == b;
@@ -622,40 +650,42 @@ static double cond_apply_binop(const char *op, double a, double b) {
     if (strcmp(op, "+") == 0) return a + b;
     if (strcmp(op, "-") == 0) return a - b;
     if (strcmp(op, "*") == 0) return a * b;
-    if (strcmp(op, "/") == 0) return b != 0 ? a / b : 0;
-    if (strcmp(op, "%") == 0) return b != 0 ? (double)((long)a % (long)b) : 0;
+    if (strcmp(op, "/") == 0 || strcmp(op, "%") == 0) {
+        if (b == 0 || !isfinite(a) || !isfinite(b)) { c->err = 1; return 0; }
+        return op[0] == '/' ? a / b : fmod(a, b);
+    }
     return 0;
 }
 
-static int match_cond_op(CondParse *c, const char *op) {
-    size_t l = strlen(op);
-    if (strncmp(c->p, op, l) == 0) { c->p += l; return 1; }
-    return 0;
+/* Inspect operators without consuming them until precedence is accepted. */
+static const char *cond_peek_op(CondParse *c) {
+    static const char *ops[] = {
+        "||", "&&", "==", "!=", "<=", ">=", "<", ">", "+", "-", "*", "/", "%", NULL
+    };
+    for (int i = 0; ops[i]; i++)
+        if (strncmp(c->p, ops[i], strlen(ops[i])) == 0) return ops[i];
+    return NULL;
 }
 
 static double cond_parse_expr(CondParse *c, int min_prec) {
+    if (c->depth >= 128) { c->err = 1; return 0; }
+    c->depth++;
     double left = cond_parse_primary(c);
-    for (;;) {
+    while (!c->err) {
         cond_skip_ws(c);
-        int prec = 0;
-        const char *op = NULL;
-        if (match_cond_op(c, "||")) { op = "||"; prec = cond_binop_prec(op); }
-        else if (match_cond_op(c, "&&")) { op = "&&"; prec = cond_binop_prec(op); }
-        else if (match_cond_op(c, "==")) { op = "=="; prec = cond_binop_prec(op); }
-        else if (match_cond_op(c, "!=")) { op = "!="; prec = cond_binop_prec(op); }
-        else if (match_cond_op(c, "<=")) { op = "<="; prec = cond_binop_prec(op); }
-        else if (match_cond_op(c, ">=")) { op = ">="; prec = cond_binop_prec(op); }
-        else if (match_cond_op(c, "<")) { op = "<"; prec = cond_binop_prec(op); }
-        else if (match_cond_op(c, ">")) { op = ">"; prec = cond_binop_prec(op); }
-        else if (match_cond_op(c, "+")) { op = "+"; prec = cond_binop_prec(op); }
-        else if (match_cond_op(c, "-")) { op = "-"; prec = cond_binop_prec(op); }
-        else if (match_cond_op(c, "*")) { op = "*"; prec = cond_binop_prec(op); }
-        else if (match_cond_op(c, "/")) { op = "/"; prec = cond_binop_prec(op); }
-        else if (match_cond_op(c, "%")) { op = "%"; prec = cond_binop_prec(op); }
+        const char *op = cond_peek_op(c);
+        int prec = op ? cond_binop_prec(op) : 0;
         if (!op || prec < min_prec) break;
+        c->p += strlen(op);
+        int shorted = (strcmp(op, "&&") == 0 && left == 0) ||
+                      (strcmp(op, "||") == 0 && left != 0);
+        if (shorted) c->skip++;
         double right = cond_parse_expr(c, prec + 1);
-        left = cond_apply_binop(op, left, right);
+        if (shorted) c->skip--;
+        left = cond_apply_binop(c, op, left, right);
+        if (!isfinite(left)) c->err = 1;
     }
+    c->depth--;
     return left;
 }
 
@@ -664,8 +694,15 @@ static int pp_eval_cond(Preproc *pp, const char *expr) {
     c.pp = pp;
     c.p = expr;
     c.err = 0;
+    c.depth = 0;
+    c.skip = 0;
     double v = cond_parse_expr(&c, 1);
-    if (c.err) return 0;
+    cond_skip_ws(&c);
+    if (c.err || !isfinite(v) || (*c.p && strncmp(c.p, "//", 2) != 0)) {
+        fprintf(stderr, "Error: invalid preprocessor condition\n");
+        g_pp_error_hits++;
+        return 0;
+    }
     return v != 0 ? 1 : 0;
 }
 
@@ -693,15 +730,95 @@ typedef struct {
    the origin travels WITH the newline instead of being added next to it: the
    buffer and the map are written by ONE statement, which is what keeps them
    from disagreeing about how many lines exist.    */
-static void pp_out_newline(char *out, size_t *out_len, size_t out_cap,
-                           const PpOrigin *org, int expanded) {
-    if (*out_len + 2 < out_cap) {
-        out[(*out_len)++] = '\n';
-        out[*out_len] = '\0';
-        if (org && org->map)
-            gcl_smap_add_line(org->map, org->file, org->line, expanded);
+/* Grow the output for included files and macro expansions. */
+static int pp_append(char **out, size_t *len, size_t *cap, const char *text, size_t n) {
+    if (n > (size_t)-1 - *len - 1) return 0;
+    size_t need = *len + n + 1;
+    if (need > *cap) {
+        size_t next = *cap;
+        while (next < need) {
+            if (next > (size_t)-1 / 2) { next = need; break; }
+            next *= 2;
+        }
+        char *grown = realloc(*out, next);
+        if (!grown) return 0;
+        *out = grown;
+        *cap = next;
     }
+    memcpy(*out + *len, text, n);
+    *len += n;
+    (*out)[*len] = '\0';
+    return 1;
 }
+
+static int pp_out_newline(char **out, size_t *len, size_t *cap,
+                          const PpOrigin *org, int expanded) {
+    if (!pp_append(out, len, cap, "\n", 1)) return 0;
+    if (org && org->map)
+        gcl_smap_add_line(org->map, org->file, org->line, expanded);
+    return 1;
+}
+
+static void collect_native(const char *, const char **, int *);
+static void collect_extern(const char *, const char **, int *);
+static void collect_register(const char *, const char **, int *);
+
+static int pp_directive_is(const char *q, const char *name) {
+    size_t n = strlen(name);
+    return strncmp(q, name, n) == 0 &&
+           (q[n] == '\0' || q[n] == ' ' || q[n] == '\t' || q[n] == '<' || q[n] == '(');
+}
+
+/* Collect only active directives, including those encountered recursively. */
+static void pp_collect_directive(Preproc *pp, const char *q) {
+    const char *one[1] = {0};
+    int count = 0, limit = 0, *used = NULL;
+    const char **items = NULL;
+    char line[MAX_LINE + 2];
+    snprintf(line, sizeof(line), "#%s", q);
+    if (pp_directive_is(q, "native")) {
+        const char *start = strchr(q, '<');
+        const char *end = start ? strchr(start + 1, '>') : NULL;
+        int valid = start && end && end > start + 1 && (size_t)(end - start - 1) < 64;
+        if (valid) {
+            for (const char *p = start + 1; p < end; p++) {
+                unsigned char ch = (unsigned char)*p;
+                if (!(ch == '_' || (ch >= 'A' && ch <= 'Z') ||
+                      (ch >= 'a' && ch <= 'z') || (p > start + 1 && ch >= '0' && ch <= '9'))) {
+                    valid = 0;
+                    break;
+                }
+            }
+        }
+        if (!valid) {
+            fprintf(stderr, "Error: invalid native module name\n");
+            g_pp_error_hits++;
+            return;
+        }
+        collect_native(line, one, &count);
+        items = pp->native_modules; used = &pp->native_count; limit = MAX_MODULES;
+    } else if (pp_directive_is(q, "extern")) {
+        collect_extern(line, one, &count);
+        items = pp->extern_dlls; used = &pp->extern_dll_count; limit = MAX_EXTERN_DLLS;
+    } else if (pp_directive_is(q, "register")) {
+        collect_register(line, one, &count);
+        items = pp->extern_regs; used = &pp->extern_reg_count; limit = MAX_EXTERN_REGS;
+    }
+    if (!count) return;
+    for (int i = 0; i < *used; i++) {
+        if (strcmp(items[i], one[0]) == 0) { free((char *)one[0]); return; }
+    }
+    if (*used >= limit) {
+        fprintf(stderr, "Error: too many native/extern/register directives\n");
+        g_pp_error_hits++;
+        free((char *)one[0]);
+        return;
+    }
+    items[(*used)++] = one[0];
+}
+
+#define PP_NEWLINE(origin, expanded) \
+    do { if (!pp_out_newline(&out, &out_len, &out_cap, origin, expanded)) goto fail; } while (0)
 
 /* `include_errors` is an OUT parameter rather than a file-scope counter: the
    recursive call passes the SAME pointer down, so an `#include` that fails
@@ -738,13 +855,19 @@ static char *pp_process(Preproc *pp, const char *src, int *include_errors,
         while (*p && *p != '\n' && *p != '\r' && line_len < sizeof(line) - 1) {
             line[line_len++] = *p++;
         }
+        if (*p && *p != '\r' && *p != '\n') {
+            fprintf(stderr, "Error: source line %d exceeds the preprocessor limit\n", src_line);
+            g_pp_error_hits++;
+            free(out);
+            return NULL;
+        }
         if (*p == '\r') p++;
         if (*p == '\n') p++;
         src_line++;
         line[line_len] = '\0';
 
         if (!line[0] || line[0] == '\r') {
-            pp_out_newline(out, &out_len, out_cap, &org, 0);
+            PP_NEWLINE(&org, 0);
             continue;
         }
 
@@ -761,6 +884,12 @@ static char *pp_process(Preproc *pp, const char *src, int *include_errors,
                         while (*p && *p != '\n' && *p != '\r' && ll < sizeof(line) - 1) {
                             line[ll++] = *p++;
                         }
+                        if (*p && *p != '\r' && *p != '\n') {
+                            fprintf(stderr, "Error: source line %d exceeds the preprocessor limit\n", src_line);
+                            g_pp_error_hits++;
+                            free(out);
+                            return NULL;
+                        }
                         if (*p == '\r') p++;
                         if (*p == '\n') p++;
                         src_line++;   /* a consumed line is a line, even in a comment */
@@ -770,7 +899,7 @@ static char *pp_process(Preproc *pp, const char *src, int *include_errors,
                 }
                 /* The whole block is ONE line of output, anchored at the line
                    the block STARTED on, which is the one org.line still holds. */
-                pp_out_newline(out, &out_len, out_cap, &org, 0);
+                PP_NEWLINE(&org, 0);
                 continue;
             }
         }
@@ -791,13 +920,29 @@ static char *pp_process(Preproc *pp, const char *src, int *include_errors,
                 if (*dq == '#') dq++;
                 while (*dq == ' ' || *dq == '\t') dq++;
                 if (strncmp(dq, "include", 7) != 0) {
-                    pp_out_newline(out, &out_len, out_cap, &org, 0);
+                    PP_NEWLINE(&org, 0);
                 }
             }
             char *q = line;
             while (*q == ' ' || *q == '\t') q++;
             q++;
             while (*q == ' ' || *q == '\t') q++;
+
+            int directive_active = 1;
+            for (int i = 0; i < inc_depth; i++)
+                if (!cond_stack[i].active) { directive_active = 0; break; }
+            int conditional = pp_directive_is(q, "if") || pp_directive_is(q, "ifdef") ||
+                pp_directive_is(q, "ifndef") || pp_directive_is(q, "elif") ||
+                pp_directive_is(q, "else") || pp_directive_is(q, "endif");
+            if (!directive_active && !conditional) continue;
+            if ((pp_directive_is(q, "if") || pp_directive_is(q, "ifdef") ||
+                 pp_directive_is(q, "ifndef")) && inc_depth >= MAX_INCLUDES) {
+                fprintf(stderr, "Error: preprocessor conditional depth limit exceeded\n");
+                g_pp_error_hits++;
+                free(out);
+                return NULL;
+            }
+            if (directive_active) pp_collect_directive(pp, q);
 
             if (strncmp(q, "include", 7) == 0) {
                 /* TURN 24 — `#if` ETKINLIGI. Bu dal eskiden kosul durumunu
@@ -814,7 +959,7 @@ static char *pp_process(Preproc *pp, const char *src, int *include_errors,
                 if (!inc_active) {
                     /* Atlanan include de BIR YER KAPLAR (B8): satir sayisi
                        kaymasin diye bos satir yazilir. */
-                    pp_out_newline(out, &out_len, out_cap, &org, 0);
+                    PP_NEWLINE(&org, 0);
                     continue;
                 }
                 q += 7;
@@ -859,8 +1004,8 @@ static char *pp_process(Preproc *pp, const char *src, int *include_errors,
                                 if (include_once_seen(full)) {
                                     /* TURN 24 — atlanan include de BIR YER
                                        KAPLAR (B8): satir sayisi kaymasin. */
-                                    pp_out_newline(out, &out_len, out_cap, &org, 0);
                                     free(inc_src);
+                                    PP_NEWLINE(&org, 0);
                                     continue;
                                 }
                                 include_once_add(full);
@@ -877,7 +1022,6 @@ static char *pp_process(Preproc *pp, const char *src, int *include_errors,
                                     inc_file = gcl_smap_add_file(org.map, full, inc_src,
                                                                  strlen(inc_src));
                             }
-                            int origins_before = gcl_smap_line_count(org.map);
                             g_include_depth++;
                             /* The SAME pointer travels down the include tree, so
                                a failure in a nested file reaches the one caller
@@ -886,21 +1030,17 @@ static char *pp_process(Preproc *pp, const char *src, int *include_errors,
                                                          org.map, inc_file);
                             g_include_depth--;
                             free(inc_src);
-                            if (processed) {
-                                size_t plen = strlen(processed);
-                                if (out_len + plen + 2 < out_cap) {
-                                    memcpy(out + out_len, processed, plen);
-                                    out_len += plen;
-                                    pp_out_newline(out, &out_len, out_cap, &org, 0);
-                                } else {
-                                    /* The paste did not fit, so those lines are
-                                       NOT in the buffer. The map must not keep
-                                       them either, or every line after the
-                                       include is off by what was dropped. */
-                                    gcl_smap_truncate(org.map, origins_before);
-                                }
+                            if (!processed) goto fail;
+                            size_t plen = strlen(processed);
+                            if (!pp_append(&out, &out_len, &out_cap, processed, plen)) {
                                 free(processed);
+                                goto fail;
                             }
+                            free(processed);
+                            PP_NEWLINE(&org, 0);
+                        } else {
+                            fprintf(stderr, "Error: cannot read #include '%s'\n", fname);
+                            if (include_errors) (*include_errors)++;
                         }
                         }
                     }
@@ -954,7 +1094,7 @@ static char *pp_process(Preproc *pp, const char *src, int *include_errors,
                 pp_undef(pp, name);
                 continue;
             }
-            if (strncmp(q, "ifdef", 5) == 0) {
+            if (pp_directive_is(q, "ifdef")) {
                 q += 5;
                 while (*q == ' ' || *q == '\t') q++;
                 char name[512];
@@ -964,11 +1104,12 @@ static char *pp_process(Preproc *pp, const char *src, int *include_errors,
                 if (inc_depth < MAX_INCLUDES) {
                     cond_stack[inc_depth].active = parent && cond;
                     cond_stack[inc_depth].any_taken = (parent && cond) ? 1 : 0;
+                    cond_stack[inc_depth].else_seen = 0;
                     inc_depth++;
                 }
                 continue;
             }
-            if (strncmp(q, "ifndef", 6) == 0) {
+            if (pp_directive_is(q, "ifndef")) {
                 q += 6;
                 while (*q == ' ' || *q == '\t') q++;
                 char name[512];
@@ -978,48 +1119,66 @@ static char *pp_process(Preproc *pp, const char *src, int *include_errors,
                 if (inc_depth < MAX_INCLUDES) {
                     cond_stack[inc_depth].active = parent && cond;
                     cond_stack[inc_depth].any_taken = (parent && cond) ? 1 : 0;
+                    cond_stack[inc_depth].else_seen = 0;
                     inc_depth++;
                 }
                 continue;
             }
-            if (strncmp(q, "if", 2) == 0) {
+            if (pp_directive_is(q, "if")) {
                 q += 2;
                 while (*q == ' ' || *q == '\t') q++;
-                int cond = pp_eval_cond(pp, q);
                 int parent = (inc_depth > 0) ? cond_stack[inc_depth - 1].active : 1;
+                int cond = parent ? pp_eval_cond(pp, q) : 0;
                 if (inc_depth < MAX_INCLUDES) {
                     cond_stack[inc_depth].active = parent && cond;
                     cond_stack[inc_depth].any_taken = (parent && cond) ? 1 : 0;
+                    cond_stack[inc_depth].else_seen = 0;
                     inc_depth++;
                 }
                 continue;
             }
-            if (strncmp(q, "elif", 4) == 0) {
+            if (pp_directive_is(q, "elif")) {
                 q += 4;
                 while (*q == ' ' || *q == '\t') q++;
                 if (inc_depth > 0) {
                     CondFrame *f = &cond_stack[inc_depth - 1];
                     int parent = (inc_depth > 1) ? cond_stack[inc_depth - 2].active : 1;
-                    if (f->any_taken) f->active = 0;
+                    if (f->else_seen) {
+                        fprintf(stderr, "Error: #elif after #else\n");
+                        g_pp_error_hits++;
+                        f->active = 0;
+                    } else if (f->any_taken || !parent) f->active = 0;
                     else {
                         int cond = pp_eval_cond(pp, q);
                         f->active = parent && cond;
                         f->any_taken = f->active ? 1 : 0;
                     }
+                } else {
+                    fprintf(stderr, "Error: unmatched #elif\n");
+                    g_pp_error_hits++;
                 }
                 continue;
             }
-            if (strncmp(q, "else", 4) == 0) {
+            if (pp_directive_is(q, "else")) {
                 if (inc_depth > 0) {
                     CondFrame *f = &cond_stack[inc_depth - 1];
                     int parent = (inc_depth > 1) ? cond_stack[inc_depth - 2].active : 1;
-                    if (f->any_taken) f->active = 0;
+                    if (f->else_seen) {
+                        fprintf(stderr, "Error: duplicate #else\n");
+                        g_pp_error_hits++;
+                        f->active = 0;
+                    } else if (f->any_taken) f->active = 0;
                     else { f->active = parent; f->any_taken = 1; }
+                    f->else_seen = 1;
+                } else {
+                    fprintf(stderr, "Error: unmatched #else\n");
+                    g_pp_error_hits++;
                 }
                 continue;
             }
-            if (strncmp(q, "endif", 5) == 0) {
+            if (pp_directive_is(q, "endif")) {
                 if (inc_depth > 0) inc_depth--;
+                else { fprintf(stderr, "Error: unmatched #endif\n"); g_pp_error_hits++; }
                 continue;
             }
             if (strncmp(q, "warning", 7) == 0) {
@@ -1068,27 +1227,28 @@ static char *pp_process(Preproc *pp, const char *src, int *include_errors,
             if (!cond_stack[i].active) { active = 0; break; }
         }
         if (!active) {
-            pp_out_newline(out, &out_len, out_cap, &org, 0);
+            PP_NEWLINE(&org, 0);
             continue;
         }
 
         char expanded[MAX_LINE * 2];
         pp_expand_line(pp, expanded, sizeof(expanded), line);
         size_t elen = strlen(expanded);
-        if (out_len + elen + 2 < out_cap) {
-            memcpy(out + out_len, expanded, elen);
-            out_len += elen;
-            /* The text differs from the line the user typed exactly when a
-               macro rewrote it, and THAT is the flag the renderer turns into
-               "(macro-expanded line: caret is approximate)". Without it the
-               frame would present expanded text as if the user had written it. */
-            pp_out_newline(out, &out_len, out_cap, &org,
-                           strcmp(line, expanded) != 0);
-        }
+        if (!pp_append(&out, &out_len, &out_cap, expanded, elen)) goto fail;
+        PP_NEWLINE(&org, strcmp(line, expanded) != 0);
     }
 
+    if (inc_depth != 0) {
+        fprintf(stderr, "Error: unterminated preprocessor conditional\n");
+        g_pp_error_hits++;
+    }
     return out;
+fail:
+    fprintf(stderr, "Error: out of memory during preprocessing\n");
+    free(out);
+    return NULL;
 }
+#undef PP_NEWLINE
 
 /* #native <Modul> satırlarını kaynaktan topla (sadece ad) */
 static void collect_native(const char *src, const char **modules, int *count) {
@@ -1213,9 +1373,8 @@ static void collect_register(const char *src, const char **recs, int *count) {
     }
 }
 
-int gcl_simple_run_source(const char *src, size_t len, const char *file_name,
-                          const char *base_dir, int argc, char **argv) {
-    if (!src) return -1;
+static int run_source_terminated(const char *src, const char *file_name,
+                                 const char *base_dir, int argc, char **argv) {
 
     /* B28/B20 — koşu (run) başına bir kez: önceki koşudan kalan `#pragma once`
        listesi ve include derinliği temizlenir. Aynı süreçte birden fazla dosya
@@ -1231,20 +1390,6 @@ int gcl_simple_run_source(const char *src, size_t len, const char *file_name,
     if (gcl_terminal_pragma_present(src)) {
         if (gcl_terminal_enter()) return 0;
     }
-
-    /* #native modül adlarını topla */
-    const char *native_modules[MAX_MODULES] = {0};
-    int native_count = 0;
-    collect_native(src, native_modules, &native_count);
-
-    /* #extern DLL'leri ve #register fonksiyonlarını topla */
-    const char *extern_dlls[MAX_EXTERN_DLLS] = {0};
-    int extern_dll_count = 0;
-    collect_extern(src, extern_dlls, &extern_dll_count);
-
-    const char *extern_regs[MAX_EXTERN_REGS] = {0};
-    int extern_reg_count = 0;
-    collect_register(src, extern_regs, &extern_reg_count);
 
     Preproc pp;
     pp_init(&pp, base_dir);
@@ -1268,8 +1413,7 @@ int gcl_simple_run_source(const char *src, size_t len, const char *file_name,
        value cannot be left behind by an earlier run. */
     int include_errors = 0;
     char *processed = pp_process(&pp, src, &include_errors, &smap, 0);
-    pp_free(&pp);
-    if (!processed) { gcl_smap_free(&smap); return -1; }
+    if (!processed) { pp_free(&pp); gcl_smap_free(&smap); return -1; }
 
     /* Aktif bir `#error` gorulduyse derleme BASARISIZDIR (C'deki gibi):
        hicbir deyim calismaz — stdout bos kalir — ve cikis kodu != 0 olur.
@@ -1278,6 +1422,7 @@ int gcl_simple_run_source(const char *src, size_t len, const char *file_name,
         fprintf(stderr, "Error: #error directive stopped compilation\n");
         gcl_smap_free(&smap);
         free(processed);
+        pp_free(&pp);
         return -1;
     }
 
@@ -1288,6 +1433,7 @@ int gcl_simple_run_source(const char *src, size_t len, const char *file_name,
         fprintf(stderr, "Error: #include failed, compilation stopped\n");
         gcl_smap_free(&smap);
         free(processed);
+        pp_free(&pp);
         return -1;
     }
 
@@ -1322,6 +1468,7 @@ int gcl_simple_run_source(const char *src, size_t len, const char *file_name,
         gcl_diag_list_free(&diags);
         gcl_smap_free(&smap);
         free(processed);
+        pp_free(&pp);
         return -1;
     }
 
@@ -1332,6 +1479,7 @@ int gcl_simple_run_source(const char *src, size_t len, const char *file_name,
         gcl_smap_free(&smap);
         gcl_token_free(tokens);
         free(processed);
+        pp_free(&pp);
         return -1;
     }
     /* Parsed clean: nothing to report, and nothing left to translate. The list
@@ -1340,22 +1488,28 @@ int gcl_simple_run_source(const char *src, size_t len, const char *file_name,
     gcl_diag_list_free(&diags);
     gcl_smap_free(&smap);
 
-    int rc = gcl_run_program(prog, base_dir, native_modules, native_count,
-                             extern_dlls, extern_dll_count,
-                             extern_regs, extern_reg_count, argc, argv);
-
-    for (int i = 0; i < native_count; i++) {
-        free((char *)native_modules[i]);
-    }
-    for (int i = 0; i < extern_dll_count; i++) {
-        free((char *)extern_dlls[i]);
-    }
-    for (int i = 0; i < extern_reg_count; i++) {
-        free((char *)extern_regs[i]);
-    }
+    int rc = gcl_run_program(prog, base_dir, pp.native_modules, pp.native_count,
+                             pp.extern_dlls, pp.extern_dll_count,
+                             pp.extern_regs, pp.extern_reg_count, argc, argv);
+    pp_free(&pp);
 
     gcl_program_free(prog);
     gcl_token_free(tokens);
     free(processed);
+    return rc;
+}
+
+
+/* The caller may supply a slice without a trailing NUL. The preprocessor
+   operates on C strings, so keep an owned, terminated copy for the run. */
+int gcl_simple_run_source(const char *src, size_t len, const char *file_name,
+                          const char *base_dir, int argc, char **argv) {
+    if (!src || len == (size_t)-1 || memchr(src, '\0', len)) return -1;
+    char *copy = malloc(len + 1);
+    if (!copy) return -1;
+    memcpy(copy, src, len);
+    copy[len] = '\0';
+    int rc = run_source_terminated(copy, file_name, base_dir, argc, argv);
+    free(copy);
     return rc;
 }

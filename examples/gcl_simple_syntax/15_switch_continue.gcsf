@@ -1,0 +1,27 @@
+#native <Stdio>
+
+int main() {
+    int total = 0;
+    for (int i = 0; i < 6; i++) {
+        if (i == 1) {
+            continue;
+        }
+        switch (i) {
+            case 0:
+                total += 10;
+                break;
+
+            case 2:
+                total += 20;
+                break;
+
+            default:
+                total += 1;
+                break;
+        }
+    }
+
+    Stdio.printf("total: {}\n", total);
+
+    return 0;
+}

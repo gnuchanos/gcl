@@ -1,0 +1,21 @@
+#native <Stdio>
+
+int perform() {
+    defer Stdio.printf("defer: cleanup\n");
+
+    try {
+        throw 7;
+    } catch (err) {
+        Stdio.printf("caught: {}\n", err);
+    } finally {
+        Stdio.printf("finally\n");
+    }
+
+    return 0;
+}
+
+int main() {
+    perform();
+
+    return 0;
+}

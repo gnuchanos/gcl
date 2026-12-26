@@ -346,7 +346,7 @@ const char *gcl_diag_code_help(GclDiagCode c) {
         case GCL_E_SEM_THROW:
             return "A 'throw' was raised and no enclosing 'try' caught it, so the run\n"
                    "stopped with exit code 1 (an UNCAUGHT throw is fatal, exactly like an\n"
-                   "exception that reaches the top of a Python program). Wrap the statement\n"
+                   "exception that reaches the top of a GCL program). Wrap the statement\n"
                    "in 'try { ... } catch (err) { ... }' to handle it.";
         case GCL_E_SEM_LOOP_CONTROL:
             return "'break' leaves a loop or a switch and 'continue' leaves one iteration\n"

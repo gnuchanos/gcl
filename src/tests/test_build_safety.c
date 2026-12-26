@@ -59,50 +59,11 @@ static int test_cleanup_symlink(void) {
     return failed;
 }
 
-static int test_pyhost_bind_argv(const char *executable) {
-    char root[160], fake_python[224], capture[224];
-    snprintf(root, sizeof(root), "src/tests/pyhost_safety_%ld", (long)getpid());
-    snprintf(fake_python, sizeof(fake_python), "%s/python3", root);
-    snprintf(capture, sizeof(capture), "%s/argv.txt", root);
-    if (mkdir(root, 0700) != 0 || symlink(executable, fake_python) != 0)
-        return 1;
-
-    const char *old_path = getenv("PATH");
-    char path[PATH_MAX * 2];
-    int path_length = snprintf(path, sizeof(path), "%s:%s", root, old_path ? old_path : "");
-    if (path_length < 0 || (size_t)path_length >= sizeof(path) ||
-        setenv("PATH", path, 1) != 0 || setenv("GCL_PYHOST_CAPTURE", capture, 1) != 0) {
-        unlink(fake_python);
-        rmdir(root);
-        return 1;
-    }
-
-    int failed = pyhost("8080") != 0 ||
-        !file_contains(capture, "-m\nhttp.server\n8080\n--bind\n127.0.0.1\n");
-    if (failed) fprintf(stderr, "pyhost must pass an explicit loopback bind address\n");
-    unlink(fake_python);
-    unlink(capture);
-    rmdir(root);
-    return failed;
-}
 #endif
 
 int main(int argc, char **argv) {
-#ifndef _WIN32
-    const char *capture = getenv("GCL_PYHOST_CAPTURE");
-    if (argc == 6 && strcmp(argv[1], "-m") == 0 &&
-        strcmp(argv[2], "http.server") == 0 && capture) {
-        FILE *file = fopen(capture, "w");
-        if (!file) return 2;
-        int ok = fprintf(file, "%s\n%s\n%s\n%s\n%s\n",
-                         argv[1], argv[2], argv[3], argv[4], argv[5]) >= 0;
-        return fclose(file) == 0 && ok ? 0 : 3;
-    }
-#else
     (void)argc;
     (void)argv;
-#endif
-
     int failed = 0;
     if (!project_name_is_single_basename("safe-name")) failed = 1;
     if (project_name_is_single_basename("../outside") ||
@@ -113,11 +74,7 @@ int main(int argc, char **argv) {
         failed = 1;
     }
 #ifndef _WIN32
-    char executable[PATH_MAX];
-    if (!realpath(argv[0], executable) ||
-        test_cleanup_symlink() != 0 ||
-        test_pyhost_bind_argv(executable) != 0)
-        failed = 1;
+    failed |= test_cleanup_symlink();
 #endif
     return failed;
 }

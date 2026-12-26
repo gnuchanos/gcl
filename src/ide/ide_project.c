@@ -218,86 +218,6 @@ void project_find_gcdata(Editor *ed, char *out, size_t outsz) {
     out[0] = '\0';
 }
 
-int editor_project_is_engine(Editor *ed) {
-    char gcdata[4096];
-    char contents[8192];
-    FILE *file;
-    size_t read_count;
-    if (!ed) return 0;
-    project_find_gcdata(ed, gcdata, sizeof(gcdata));
-    if (!gcdata[0]) return 0;
-    file = fopen(gcdata, "rb");
-    if (!file) return 0;
-    read_count = fread(contents, 1, sizeof(contents) - 1, file);
-    if (ferror(file)) {
-        fclose(file);
-        return 0;
-    }
-    fclose(file);
-    contents[read_count] = '\0';
-    return strstr(contents, "\"project_type\"") != NULL &&
-           strstr(contents, "\"gcl_engine\"") != NULL;
-}
-
-void editor_preview_project(Editor *ed) {
-    char gcdata[4096];
-    char engine[4096];
-    char base_dir[4096];
-    char main_gcsf[8192];
-    const char *exe_dir;
-    const char *engine_name;
-    const char *separator;
-    const char *argv[3];
-    int written;
-    if (!ed) return;
-    project_find_gcdata(ed, gcdata, sizeof(gcdata));
-    if (!gcdata[0]) {
-        snprintf(ed->output, sizeof(ed->output),
-                 "Error: no project.gcdata found (open/create a project first)\n");
-        ed->output_len = strlen(ed->output);
-        ed->output_visible = 1;
-        return;
-    }
-    fs_parent_dir(gcdata, base_dir, sizeof(base_dir));
-    if (snprintf(main_gcsf, sizeof(main_gcsf), "%s/main.gcsf", base_dir) >=
-        (int)sizeof(main_gcsf)) {
-        snprintf(ed->output, sizeof(ed->output),
-                 "Error: main.gcsf path is too long\n");
-        ed->output_len = strlen(ed->output);
-        ed->output_visible = 1;
-        return;
-    }
-    if (FileExists(main_gcsf)) tab_add(ed, main_gcsf);
-    exe_dir = getenv("GCL_EXE_DIR");
-    if (!exe_dir || !exe_dir[0]) {
-        snprintf(ed->output, sizeof(ed->output),
-                 "Error: GCL_EXE_DIR is not set; cannot locate gcl-engine\n");
-        ed->output_len = strlen(ed->output);
-        ed->output_visible = 1;
-        return;
-    }
-#ifdef _WIN32
-    engine_name = "gcl-engine.exe";
-    separator = "\\";
-#else
-    engine_name = "gcl-engine";
-    separator = "/";
-#endif
-    written = snprintf(engine, sizeof(engine), "%s%s%s",
-                       exe_dir, separator, engine_name);
-    if (written < 0 || (size_t)written >= sizeof(engine)) {
-        snprintf(ed->output, sizeof(ed->output),
-                 "Error: gcl-engine path is too long\n");
-        ed->output_len = strlen(ed->output);
-        ed->output_visible = 1;
-        return;
-    }
-    argv[0] = engine;
-    argv[1] = gcdata;
-    argv[2] = NULL;
-    gcl_ide_proc_start_argv(ed, argv, "Scene Preview", NULL);
-}
-
 void editor_run_project(Editor *ed) {
     char gcdata[4096];
     project_find_gcdata(ed, gcdata, sizeof(gcdata));
@@ -337,8 +257,7 @@ void editor_run_project(Editor *ed) {
     if (logf) fputs("=== gcl -run ===\n", logf);
 
     /* Project Run: unlike standalone -run, force GCL_PROJECT_DIR to the
-       PROJECT ROOT. Otherwise Embed.Run subprocesses resolve the script path
-       relative to the workspace (e.g. D:\GnuchanOS/scripts/main.lua — wrong).
+       PROJECT ROOT.
        This env is inherited by the child process; run_gcl preserves an externally set value. */
 #ifdef _WIN32
     _putenv_s("GCL_PROJECT_DIR", base_dir);
@@ -357,16 +276,8 @@ void editor_run_project(Editor *ed) {
 #endif
     const char *self = getenv("GCL_EXE_PATH");
     if (!self || !self[0]) self = "gcl";
-    char cmd[20480];
-#ifdef _WIN32
-    snprintf(cmd, sizeof(cmd), "cmd /c \"\"%s\" -run \"%s\"\" 2>&1", self, main_gcsf);
-#else
-    snprintf(cmd, sizeof(cmd), "\"%s\" -run \"%s\" 2>&1", self, main_gcsf);
-#endif
-    /* Async process instead of synchronous popen: the IDE does not freeze, and
-       the process ends when the IDE closes. logf becomes the process's log
-       handle (poll writes, kill closes). */
-    gcl_ide_proc_start(ed, cmd, main_gcsf, logf);
+    const char *argv[] = { self, "-run", main_gcsf, NULL };
+    gcl_ide_proc_start_argv(ed, argv, main_gcsf, logf);
 }
 
 void run_project_dialog(Editor *ed) {
@@ -398,7 +309,7 @@ void run_project_dialog(Editor *ed) {
     }
     gcl_ensure_dir(full);
     /* The IDE creates the project skeleton ITSELF — gcl -new is NOT called.
-       Directories + main.gcsf + project.gcdata + scripts/main.{lua,py} are generated. */
+       Directories + main.gcsf + project.gcdata are generated. */
     {
         const char *dirs[] = { "scripts", "assets", "include", "external", "lib", "out", NULL };
         for (int i = 0; dirs[i]; i++) {
@@ -419,34 +330,17 @@ void run_project_dialog(Editor *ed) {
         if (mf) {
             int gcl_scene = ed->new_project_gcl_scene;
             int gcl_raylib = ed->new_project_gcl_raylib;
-            int lua_on = ed->new_project_open_lua;
-            int py_on = ed->new_project_open_python;
-            int lua_scene = ed->new_project_lua_scene;
-            int py_scene = ed->new_project_python_scene;
-            int want_embed = (lua_on || py_on);
-            int engine_project = ed->new_project_engine_project;
 
             fputs("#native <Stdio>\n", mf);
-            if (want_embed) fputs("#native <Embed>\n", mf);
-            if (gcl_raylib && !engine_project)
+            if (gcl_raylib)
                 fputs("#native <Raylib>\n", mf);
 
-            if (gcl_scene == 0 && (!gcl_raylib || engine_project) &&
-                !want_embed) {
+            if (gcl_scene == 0 && !gcl_raylib) {
                 /* Pure Empty — just hello world */
                 fputs("\nint main() {\n", mf);
                 fputs("    Stdio.printf(\"Hello, GCL!\\n\");\n", mf);
-                if (lua_on) fputs("    Embed.Run(type=\"lua\");\n", mf);
-                if (py_on)   fputs("    Embed.Run(type=\"python\");\n", mf);
                 fputs("    return 0;\n", mf);
                 fputs("}\n", mf);
-                fclose(mf);
-            } else if (engine_project) {
-                fputs("\nint main() {\n", mf);
-                fputs("    Stdio.printf(\"GCL Engine project ready.\\n\");\n", mf);
-                if (lua_on) fputs("    Embed.Run(type=\"lua\");\n", mf);
-                if (py_on) fputs("    Embed.Run(type=\"python\");\n", mf);
-                fputs("    return 0;\n}\n", mf);
                 fclose(mf);
             } else {
                 /* GCL typedef struct camera definitions — equivalent to raylib
@@ -479,8 +373,6 @@ void run_project_dialog(Editor *ed) {
                 }
                 fputs("\nint main() {\n", mf);
                 fputs("    Stdio.printf(\"Hello, GCL!\\n\");\n", mf);
-                if (lua_on) fputs("    Embed.Run(type=\"lua\");\n", mf);
-                if (py_on)   fputs("    Embed.Run(type=\"python\");\n", mf);
 
                 if (gcl_raylib) {
                     if (gcl_scene == 2) {
@@ -556,222 +448,25 @@ void run_project_dialog(Editor *ed) {
         snprintf(gcdata_path, sizeof(gcdata_path), "%s/project.gcdata", full);
         FILE *gf = fopen(gcdata_path, "wb");
         if (gf) {
-            /* Lua/Python raylib: if Enable is on, a raylib window template is
+            /* GCL Raylib: if Enable is on, a raylib window template is
                generated even in the Empty scene. "Empty" = empty window + hello,
                "2D"/"3D" = template with a camera. */
-            int lua_raylib = ed->new_project_open_lua;
-            int py_raylib = ed->new_project_open_python;
             fprintf(gf, "{\n");
             fprintf(gf, "  \"project_name\": \"%s\",\n", ed->project_name_input);
-            if (ed->new_project_engine_project)
-                fprintf(gf, "  \"project_type\": \"gcl_engine\",\n");
             fprintf(gf, "  \"developer_name\": \"developer\",\n");
             fprintf(gf, "  \"version\": 0.100,\n");
             /* Build-time exe icon (Windows PE resource / Linux .desktop). */
             fprintf(gf, "  \"icon\": \"%s\",\n", GCL_ICON_REL_PATH);
-            fprintf(gf, "  \"open_lua\": %s,\n", ed->new_project_open_lua ? "true" : "false");
-            fprintf(gf, "  \"open_lua_raylib\": %s,\n", lua_raylib ? "true" : "false");
-            fprintf(gf, "  \"open_python\": %s,\n", ed->new_project_open_python ? "true" : "false");
-            fprintf(gf, "  \"open_python_raylib\": %s,\n", py_raylib ? "true" : "false");
             fprintf(gf, "  \"single_bundle\": false,\n");
-            fprintf(gf, "  \"lua_main_file\": \"main.lua\",\n");
-            fprintf(gf, "  \"python_main_file\": \"main.py\",\n");
             fprintf(gf, "  \"gcl_include_path\": \"include\",\n");
             fprintf(gf, "  \"gcl_lib_path\": \"lib\",\n");
             fprintf(gf, "  \"gcl_external_path\": \"external\",\n");
-            fprintf(gf, "  \"python_import_path\": \"scripts\",\n");
-            fprintf(gf, "  \"lua_import_path\": \"scripts\",\n");
-            fprintf(gf, "  \"raylib_asset_directory_path\": \"assets\",\n");
-            fprintf(gf, "  \"ecs\": {\n");
-            fprintf(gf, "    \"schema_version\": 1,\n");
-            fprintf(gf, "    \"entities\": [{\n");
-            fprintf(gf, "      \"id\": \"FPS Player\",\n");
-            fprintf(gf, "      \"components\": {\n");
-            fprintf(gf, "        \"transform\": {\"position\": [0, 0, 0], ");
-            fprintf(gf, "\"rotation_degrees\": [0, 0, 0], \"scale\": [1, 1, 1]},\n");
-            fprintf(gf, "        \"fps_player\": {}\n");
-            fprintf(gf, "      }\n");
-            fprintf(gf, "    }]\n");
-            fprintf(gf, "  }\n");
+            fprintf(gf, "  \"raylib_asset_directory_path\": \"assets\"\n");
             fprintf(gf, "}\n");
             fclose(gf);
         }
-        if (ed->new_project_open_lua) {
-            char lp[8192];
-            snprintf(lp, sizeof(lp), "%s/scripts/main.lua", full);
-            FILE *lf = fopen(lp, "wb");
-            if (lf) {
-                /* Engine projects use scripts without a separate Raylib window. */
-                if (ed->new_project_engine_project) {
-                    fputs("-- Embedded Lua for the GCL Engine project\n"
-                          "print(\"Lua runtime enabled\")\n", lf);
-                } else if (ed->new_project_lua_scene == 2) {
-                    /* Lua 3D — real Camera3D table object */
-                    fputs(
-                        "-- GCL Lua 3D example\n"
-                        "gcl.init()\n"
-                        "\n"
-                        "raylib.InitWindow(800, 600, \"GCL Lua 3D Project\")\n"
-                        "raylib.SetTargetFPS(60)\n"
-                        "\n"
-                        "local camera = raylib.Camera3D()\n"
-                        "camera.position = { x = 10.0, y = 10.0, z = 10.0 }\n"
-                        "camera.target = { x = 0.0, y = 0.0, z = 0.0 }\n"
-                        "camera.up = { x = 0.0, y = 1.0, z = 0.0 }\n"
-                        "camera.fovy = 45.0\n"
-                        "camera.projection = raylib.CAMERA_PERSPECTIVE\n"
-                        "\n"
-                        "while not raylib.WindowShouldClose() do\n"
-                        "    raylib.UpdateCamera(camera, raylib.CAMERA_FREE)\n"
-                        "    raylib.BeginDrawing()\n"
-                        "    raylib.ClearBackground(raylib.RAYWHITE)\n"
-                        "    raylib.BeginMode3D(camera)\n"
-                        "    raylib.DrawCube(raylib.Vector3(0.0, 0.0, 0.0), 2.0, 2.0, 2.0, raylib.RED)\n"
-                        "    raylib.DrawCubeWires(raylib.Vector3(0.0, 0.0, 0.0), 2.0, 2.0, 2.0, raylib.MAROON)\n"
-                        "    raylib.DrawGrid(10, 1.0)\n"
-                        "    raylib.EndMode3D()\n"
-                        "    raylib.EndDrawing()\n"
-                        "end\n"
-                        "\n"
-                        "raylib.CloseWindow()\n", lf);
-                } else if (ed->new_project_lua_scene == 1) {
-                    /* Lua 2D — real Camera2D table object */
-                    fputs(
-                        "-- GCL Lua 2D example\n"
-                        "gcl.init()\n"
-                        "\n"
-                        "raylib.InitWindow(800, 600, \"GCL Lua 2D Project\")\n"
-                        "raylib.SetTargetFPS(60)\n"
-                        "\n"
-                        "local camera = raylib.Camera2D()\n"
-                        "camera.offset = { x = 400.0, y = 300.0 }\n"
-                        "camera.target = { x = 0.0, y = 0.0 }\n"
-                        "camera.rotation = 0.0\n"
-                        "camera.zoom = 1.0\n"
-                        "\n"
-                        "while not raylib.WindowShouldClose() do\n"
-                        "    raylib.BeginDrawing()\n"
-                        "    raylib.ClearBackground(raylib.BLACK)\n"
-                        "    raylib.BeginMode2D(camera)\n"
-                        "    raylib.DrawCircle(400, 300, 50, raylib.RED)\n"
-                        "    raylib.DrawText(\"GCL Lua 2D Project\", 20, 20, 20, raylib.WHITE)\n"
-                        "    raylib.EndMode2D()\n"
-                        "    raylib.EndDrawing()\n"
-                        "end\n"
-                        "\n"
-                        "raylib.CloseWindow()\n", lf);
-                } else {
-                    /* Lua Empty — empty window + hello */
-                    fputs(
-                        "-- GCL Lua Empty example\n"
-                        "gcl.init()\n"
-                        "\n"
-                        "raylib.InitWindow(800, 600, \"GCL Lua Project\")\n"
-                        "raylib.SetTargetFPS(60)\n"
-                        "\n"
-                        "while not raylib.WindowShouldClose() do\n"
-                        "    raylib.BeginDrawing()\n"
-                        "    raylib.ClearBackground(raylib.BLACK)\n"
-                        "    raylib.DrawText(\"Hello from Lua embedded in GCL!\", 20, 20, 20, raylib.WHITE)\n"
-                        "    raylib.EndDrawing()\n"
-                        "end\n"
-                        "\n"
-                        "raylib.CloseWindow()\n", lf);
-                }
-                fclose(lf);
-            }
-        }
-        if (ed->new_project_open_python) {
-            char pp2[8192];
-            snprintf(pp2, sizeof(pp2), "%s/scripts/main.py", full);
-            FILE *pf = fopen(pp2, "wb");
-            if (pf) {
-                /* Engine projects use scripts without a separate Raylib window. */
-                if (ed->new_project_engine_project) {
-                    fputs("# Embedded Python for the GCL Engine project\n"
-                          "print(\"Python runtime enabled\")\n", pf);
-                } else if (ed->new_project_python_scene == 2) {
-                    /* Python 3D — real Camera3D dict object */
-                    fputs(
-                        "# GCL Python 3D example\n"
-                        "import raylib\n"
-                        "import gcl\n"
-                        "\n"
-                        "gcl.init()\n"
-                        "\n"
-                        "raylib.InitWindow(800, 600, \"GCL Python 3D Project\")\n"
-                        "raylib.SetTargetFPS(60)\n"
-                        "\n"
-                        "camera = raylib.Camera3D()\n"
-                        "camera[\"position\"] = { \"x\": 10.0, \"y\": 10.0, \"z\": 10.0 }\n"
-                        "camera[\"target\"] = { \"x\": 0.0, \"y\": 0.0, \"z\": 0.0 }\n"
-                        "camera[\"up\"] = { \"x\": 0.0, \"y\": 1.0, \"z\": 0.0 }\n"
-                        "camera[\"fovy\"] = 45.0\n"
-                        "camera[\"projection\"] = raylib.CAMERA_PERSPECTIVE\n"
-                        "\n"
-                        "while not raylib.WindowShouldClose():\n"
-                        "    raylib.UpdateCamera(camera, raylib.CAMERA_FREE)\n"
-                        "    raylib.BeginDrawing()\n"
-                        "    raylib.ClearBackground(raylib.RAYWHITE)\n"
-                        "    raylib.BeginMode3D(camera)\n"
-                        "    raylib.DrawCube(raylib.Vector3(0.0, 0.0, 0.0), 2.0, 2.0, 2.0, raylib.RED)\n"
-                        "    raylib.DrawCubeWires(raylib.Vector3(0.0, 0.0, 0.0), 2.0, 2.0, 2.0, raylib.MAROON)\n"
-                        "    raylib.DrawGrid(10, 1.0)\n"
-                        "    raylib.EndMode3D()\n"
-                        "    raylib.EndDrawing()\n"
-                        "\n"
-                        "raylib.CloseWindow()\n", pf);
-                } else if (ed->new_project_python_scene == 1) {
-                    /* Python 2D — real Camera2D dict object */
-                    fputs(
-                        "# GCL Python 2D example\n"
-                        "import raylib\n"
-                        "import gcl\n"
-                        "\n"
-                        "gcl.init()\n"
-                        "\n"
-                        "raylib.InitWindow(800, 600, \"GCL Python 2D Project\")\n"
-                        "raylib.SetTargetFPS(60)\n"
-                        "\n"
-                        "camera = raylib.Camera2D()\n"
-                        "camera[\"offset\"] = { \"x\": 400.0, \"y\": 300.0 }\n"
-                        "camera[\"target\"] = { \"x\": 0.0, \"y\": 0.0 }\n"
-                        "camera[\"rotation\"] = 0.0\n"
-                        "camera[\"zoom\"] = 1.0\n"
-                        "\n"
-                        "while not raylib.WindowShouldClose():\n"
-                        "    raylib.BeginDrawing()\n"
-                        "    raylib.ClearBackground(raylib.BLACK)\n"
-                        "    raylib.BeginMode2D(camera)\n"
-                        "    raylib.DrawCircle(400, 300, 50, raylib.RED)\n"
-                        "    raylib.DrawText(\"GCL Python 2D Project\", 20, 20, 20, raylib.WHITE)\n"
-                        "    raylib.EndMode2D()\n"
-                        "    raylib.EndDrawing()\n"
-                        "\n"
-                        "raylib.CloseWindow()\n", pf);
-                } else {
-                    /* Python Empty — empty window + hello */
-                    fputs(
-                        "# GCL Python Empty example\n"
-                        "import raylib\n"
-                        "import gcl\n"
-                        "\n"
-                        "gcl.init()\n"
-                        "\n"
-                        "raylib.InitWindow(800, 600, \"GCL Python Project\")\n"
-                        "raylib.SetTargetFPS(60)\n"
-                        "\n"
-                        "while not raylib.WindowShouldClose():\n"
-                        "    raylib.BeginDrawing()\n"
-                        "    raylib.ClearBackground(raylib.BLACK)\n"
-                        "    raylib.DrawText(\"Hello from Python embedded in GCL!\", 20, 20, 20, raylib.WHITE)\n"
-                        "    raylib.EndDrawing()\n"
-                        "\n"
-                        "raylib.CloseWindow()\n", pf);
-                }
-                fclose(pf);
-            }
-        }
+
+
     }
     /* Open the new project */
     str_copy_fixed(ed->new_project_path, sizeof(ed->new_project_path), base);
@@ -785,7 +480,6 @@ void run_project_dialog(Editor *ed) {
     snprintf(status_tmp, sizeof(status_tmp), "Project created: %s", full);
     str_copy_fixed(ed->status_msg, sizeof(ed->status_msg), status_tmp);
     ed->status_msg_time = GetTime();
-    if (ed->new_project_engine_project) editor_preview_project(ed);
 }
 
 void editor_build_project(Editor *ed) {

@@ -11,6 +11,8 @@ static int g_tab = 0;               /* 0=Editor, 1=Effects, 2=Theme */
 static int g_font_scratch = 14;
 static int g_theme_scratch = 0;
 static int g_theme_dd_open = 0;
+static float g_content_scroll = 0.0f;
+static int g_content_scroll_dragging = 0;
 
 static unsigned int rgc(Color c) { return ColorToInt(c); }
 
@@ -45,6 +47,7 @@ static void sync_raygui_style(const GclIdeTheme *t, int font_sz) {
     GuiSetStyle(BUTTON,  BORDER_COLOR_NORMAL,  rgc(t->accent));
     GuiSetStyle(BUTTON,  BORDER_COLOR_FOCUSED, rgc(t->accent));
     GuiSetStyle(BUTTON,  BORDER_COLOR_PRESSED, rgc(t->accent));
+    GuiSetStyle(BUTTON,  TEXT_ALIGNMENT,       TEXT_ALIGN_CENTER);
 }
 
 /* raygui kontrolü çizer; etiket/değer bizim kesin koordinatlarımızla.
@@ -112,6 +115,8 @@ void gcl_settings_panel_open(Editor *ed) {
     g_theme_scratch = ed->settings.theme_index;
     g_tab = 0;
     g_theme_dd_open = 0;
+    g_content_scroll = 0.0f;
+    g_content_scroll_dragging = 0;
     g_open = 1;
     ed->settings_open = 1;
 }
@@ -167,14 +172,15 @@ void gcl_settings_panel_draw(Editor *ed, int w, int h, int font_sz, GclIdeTheme 
 
     int content_top = dy + header_h;
     int content_bottom = dy + dh - footer_h;
+    int content_h = content_bottom - content_top;
 
     /* İçeriği paneline kırp — hiçbir yazı dışarı çıkamaz */
-    BeginScissorMode(dx + 6, content_top, dw - 12, content_bottom - content_top);
+    BeginScissorMode(dx + 6, content_top, dw - 12, content_h);
 
     int leftw = 116;
     int lx = dx + 14;
     int rx = lx + leftw + 14;
-    int rw = dx + dw - 14 - rx;
+    int rw = dx + dw - 26 - rx;
 
     /* ---- Sol sekmeler — HER ZAMAN aynı yerde, kaybolmaz ---- */
     const char *tabs[] = { "Editor", "Effects", "Theme" };
@@ -191,14 +197,29 @@ void gcl_settings_panel_draw(Editor *ed, int w, int h, int font_sz, GclIdeTheme 
             IsMouseButtonPressed(MOUSE_BUTTON_LEFT)) {
             g_tab = i;
             g_theme_dd_open = 0;
+            g_content_scroll = 0.0f;
         }
         ty += 44;
     }
 
     /* ---- Sağ içerik ---- */
     int cx = rx;
-    int cy = content_top + 14;
-    int cw2 = rw;
+    float content_size = g_tab == 0 ? 190.0f :
+        g_tab == 1 ? 420.0f : 40.0f +
+            (float)gcl_ide_theme_count()*30.0f;
+    float max_content_scroll = fmaxf(0.0f,
+        content_size - (float)(content_h - 20));
+    float wheel = GetMouseWheelMove();
+    Rectangle content_view = { (float)rx, (float)(content_top + 4),
+        (float)rw, (float)(content_h - 8) };
+    if (max_content_scroll <= 0.0f) g_content_scroll = 0.0f;
+    if (g_content_scroll > max_content_scroll)
+        g_content_scroll = max_content_scroll;
+    if (CheckCollisionPointRec(GetMousePosition(), content_view) && wheel != 0.0f)
+        g_content_scroll = fminf(max_content_scroll,
+            fmaxf(0.0f, g_content_scroll - wheel*32.0f));
+    int cy = content_top + 14 - (int)g_content_scroll;
+    int cw2 = rw - 8;
 
     if (g_tab == 0) {
         /* Editor */
@@ -253,6 +274,13 @@ void gcl_settings_panel_draw(Editor *ed, int w, int h, int font_sz, GclIdeTheme 
     }
 
     EndScissorMode();
+    {
+        Rectangle track = { (float)(dx + dw - 16), (float)(content_top + 4),
+            6.0f, (float)(content_h - 8) };
+        ui_vertical_scrollbar(track, content_size,
+            (float)(content_h - 20), &g_content_scroll,
+            &g_content_scroll_dragging, 0, t);
+    }
 
     /* ---- Footer butonlar — genişlik metne göre, sağa hizalı ---- */
     const char *apply_lbl = "Apply";
@@ -323,8 +351,7 @@ void draw_about_panel(Editor *ed, int w, int h, int font_sz, GclIdeTheme *t) {
         GuiSetStyle(DEFAULT, TEXT_ALIGNMENT, TEXT_ALIGN_LEFT);
         GuiLabel((Rectangle){ (float)x, (float)yy, (float)(dw - 40), 120 },
                  "GCL (Gnuchan Language) is an educational development environment "
-                 "for game programming, which additionally allows multi-processing "
-                 "through embedded Lua and Python.");
+                 "for game programming, with native modules and an integrated editor.");
         GuiSetStyle(DEFAULT, TEXT_WRAP_MODE, wrap_prev);
         GuiSetStyle(DEFAULT, TEXT_ALIGNMENT, align_prev);
     }
@@ -354,15 +381,15 @@ void draw_help_panel(Editor *ed, int w, int h, int font_sz, GclIdeTheme *t) {
     /* Kısayollar koddan doğrulanmıştır (bkz. yukarıdaki not). */
     static const HelpRow rows[] = {
         { "Ctrl+N",          "New tab" },
-        { "Ctrl+Shift+O",    "Open file..." },
+        { "Ctrl+Shift+O",    "Open file" },
         { "Ctrl+S",          "Save" },
         { "Ctrl+W",          "Close active tab" },
-        { "Ctrl+Space",      "Toggle explorer" },
-        { "Shift+Space",     "Toggle explorer (alias)" },
+        { "Ctrl+Space",      "Smart completion" },
+        { "Ctrl+R",          "Command palette" },
         { "Ctrl+O",          "Toggle output panel" },
         { "Ctrl+J",          "Toggle output panel (alias)" },
         { "Ctrl+F",          "Fullscreen" },
-        { "Ctrl+E",          "Settings..." },
+        { "Ctrl+E",          "Settings" },
         { "Ctrl+I",          "Smart completion" },
         { "Ctrl+Z",          "Undo" },
         { "Ctrl+Y",          "Redo" },
@@ -370,7 +397,7 @@ void draw_help_panel(Editor *ed, int w, int h, int font_sz, GclIdeTheme *t) {
         { "Ctrl+X",          "Cut" },
         { "Ctrl+V",          "Paste" },
         { "Ctrl+A",          "Select all" },
-        { "F5 / Ctrl+R",     "Run" },
+        { "F5",              "Run" },
         { "Tab / Shift+Tab", "Indent / outdent" },
         { "Enter",           "New line (auto indent)" },
         { "Ctrl+MouseWheel", "Zoom editor font" },
@@ -402,14 +429,30 @@ void draw_help_panel(Editor *ed, int w, int h, int font_sz, GclIdeTheme *t) {
     int what_x = dx + 26 + 190;
     int row_y = dy + header_h + 8;
     int clip_h = dy + dh - footer_h - row_y;
+    int content_height = row_count*row_h;
+    Rectangle scroll_area = { (float)(dx + 6), (float)row_y,
+        (float)(dw - 18), (float)clip_h };
+    float max_scroll = fmaxf(0.0f,
+        (float)content_height - (float)clip_h);
+    float wheel = GetMouseWheelMove();
+    if (CheckCollisionPointRec(GetMousePosition(), scroll_area) && wheel != 0.0f)
+        ed->help_scroll = fminf(max_scroll,
+            fmaxf(0.0f, ed->help_scroll - wheel*36.0f));
+    if (ed->help_scroll > max_scroll) ed->help_scroll = max_scroll;
 
-    BeginScissorMode(dx + 6, row_y, dw - 12, clip_h);
+    BeginScissorMode(dx + 6, row_y, dw - 18, clip_h);
     for (int i = 0; i < row_count; i++) {
-        DrawText(rows[i].keys, key_x, row_y, font_sz, t->accent);
-        DrawText(rows[i].what, what_x, row_y, font_sz, t->text);
-        row_y += row_h;
+        int y = row_y + i*row_h - (int)ed->help_scroll;
+        DrawText(rows[i].keys, key_x, y, font_sz, t->accent);
+        DrawText(rows[i].what, what_x, y, font_sz, t->text);
     }
     EndScissorMode();
+    {
+        Rectangle track = { (float)(dx + dw - 15), (float)row_y,
+            6.0f, (float)clip_h };
+        ui_vertical_scrollbar(track, (float)content_height, (float)clip_h,
+            &ed->help_scroll, &ed->help_scroll_dragging, 0, t);
+    }
 
     int ok_w = MeasureText("Close", font_sz) + 28;
     if (GuiButton((Rectangle){ (float)(dx + dw - 14 - ok_w), (float)(dy + dh - 44), (float)ok_w, 30 }, "Close"))

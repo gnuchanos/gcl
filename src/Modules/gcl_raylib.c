@@ -38,6 +38,9 @@
 #include <math.h>
 #include <stdbool.h>
 #include <stdint.h>
+#ifdef __EMSCRIPTEN__
+#include <emscripten.h>
+#endif
 
 /* ---------- Handle registry ---------- */
 #define MAX_HANDLES 512
@@ -1106,7 +1109,13 @@ static double fn_CloseWindow(int argc,const char**argv){
     g_glsl_version = 0;
     return 0.0;
 }
-static double fn_WindowShouldClose(int argc,const char**argv){(void)argc;(void)argv;return WindowShouldClose()?1.0:0.0;}
+static double fn_WindowShouldClose(int argc,const char**argv){
+    (void)argc;(void)argv;
+#ifdef __EMSCRIPTEN__
+    emscripten_sleep(16);
+#endif
+    return WindowShouldClose()?1.0:0.0;
+}
 static double fn_IsWindowReady(int argc,const char**argv){(void)argc;(void)argv;return IsWindowReady()?1.0:0.0;}
 static double fn_IsWindowFullscreen(int argc,const char**argv){(void)argc;(void)argv;return IsWindowFullscreen()?1.0:0.0;}
 static double fn_IsWindowHidden(int argc,const char**argv){(void)argc;(void)argv;return IsWindowHidden()?1.0:0.0;}
@@ -3194,13 +3203,13 @@ static double fn_DrawTriangleStrip3D(int argc,const char**argv){
     if (count >= 3) DrawTriangleStrip3D(pts, count, tint);
     return 0.0;
 }
-static double fn_DrawCube(int argc,const char**argv){ DrawCube(v3_arg(argv,0),ff(argv[3]),ff(argv[4]),ff(argv[5]),ci(argv,6)); return 0.0; }
-static double fn_DrawCubeV(int argc,const char**argv){ DrawCubeV(v3_arg(argv,0),v3_arg(argv,3),ci(argv,6)); return 0.0; }
+static double fn_DrawCube(int argc,const char**argv){ if(!argv||argc<7)return 0.0; DrawCube(v3_arg(argv,0),ff(argv[3]),ff(argv[4]),ff(argv[5]),ci(argv,6)); return 0.0; }
+static double fn_DrawCubeV(int argc,const char**argv){ if(!argv||argc<7)return 0.0; DrawCubeV(v3_arg(argv,0),v3_arg(argv,3),ci(argv,6)); return 0.0; }
 static double fn_DrawCubeWires(int argc,const char**argv){ DrawCubeWires(v3_arg(argv,0),ff(argv[3]),ff(argv[4]),ff(argv[5]),ci(argv,6)); return 0.0; }
 static double fn_DrawCubeWiresV(int argc,const char**argv){ DrawCubeWiresV(v3_arg(argv,0),v3_arg(argv,3),ci(argv,6)); return 0.0; }
-static double fn_DrawSphere(int argc,const char**argv){ DrawSphere(v3_arg(argv,0),ff(argv[3]),ci(argv,4)); return 0.0; }
-static double fn_DrawSphereEx(int argc,const char**argv){ DrawSphereEx(v3_arg(argv,0),ff(argv[3]),ii(argv[4]),ii(argv[5]),ci(argv,6)); return 0.0; }
-static double fn_DrawSphereWires(int argc,const char**argv){ DrawSphereWires(v3_arg(argv,0),ff(argv[3]),ii(argv[4]),ii(argv[5]),ci(argv,6)); return 0.0; }
+static double fn_DrawSphere(int argc,const char**argv){ if(!argv||argc<5)return 0.0; DrawSphere(v3_arg(argv,0),ff(argv[3]),ci(argv,4)); return 0.0; }
+static double fn_DrawSphereEx(int argc,const char**argv){ if(!argv||argc<7)return 0.0; DrawSphereEx(v3_arg(argv,0),ff(argv[3]),ii(argv[4]),ii(argv[5]),ci(argv,6)); return 0.0; }
+static double fn_DrawSphereWires(int argc,const char**argv){ if(!argv||argc<7)return 0.0; DrawSphereWires(v3_arg(argv,0),ff(argv[3]),ii(argv[4]),ii(argv[5]),ci(argv,6)); return 0.0; }
 static double fn_DrawCylinder(int argc,const char**argv){ DrawCylinder(v3_arg(argv,0),ff(argv[3]),ff(argv[4]),ff(argv[5]),ii(argv[6]),ci(argv,7)); return 0.0; }
 static double fn_DrawCylinderEx(int argc,const char**argv){ DrawCylinderEx(v3_arg(argv,0),v3_arg(argv,3),ff(argv[6]),ff(argv[7]),ii(argv[8]),ci(argv,9)); return 0.0; }
 static double fn_DrawCylinderWires(int argc,const char**argv){ DrawCylinderWires(v3_arg(argv,0),ff(argv[3]),ff(argv[4]),ff(argv[5]),ii(argv[6]),ci(argv,7)); return 0.0; }

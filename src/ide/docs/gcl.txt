@@ -1,0 +1,77 @@
+GCL — GCL IDE Reference
+======================
+
+GCL source files use the .gcsf extension.
+Run: gcl -run file.gcsf
+In the IDE: open the file and press F5.
+Open this reference again with Ctrl+R, then type doc GCL.
+
+First program
+-------------
+#native <Stdio>
+
+int main(int argc, char **argv) {
+    Stdio.printf("Hello, {}!\n", "GCL");
+    return 0;
+}
+
+The interpreter calls main when it is present. Native modules are loaded
+with #native <Name> and called with Name.Function(...).
+
+Types and control flow
+----------------------
+int count = 3;
+float speed = 2.5;
+bool ready = true;
+char *message = "hello";
+
+for (int i = 0; i < count; i++) {
+    if (ready) {
+        Stdio.printf("{}\n", i);
+    }
+}
+
+int add(int a, int b) {
+    return a + b;
+}
+
+GCL uses C-like declarations, arrays, structs and enums. Runtime arithmetic
+uses double precision; very large integers may lose precision.
+
+struct Point { float x; float y; };
+struct Point p = {1, 2};
+
+Preprocessor
+------------
+#include "other.gcsf"     Include another source file
+#define NAME value       Define a macro
+#ifdef NAME              Conditional compilation
+#else
+#endif
+#native <Raylib>          Load the Raylib bindings
+
+Raylib
+------
+#native <Raylib>
+
+int main() {
+    Raylib.InitWindow(800, 600, "GCL");
+    Raylib.SetTargetFPS(60);
+    while (!Raylib.WindowShouldClose()) {
+        Raylib.BeginDrawing();
+        Raylib.ClearBackground(Raylib.BLACK);
+        Raylib.EndDrawing();
+    }
+    Raylib.CloseWindow();
+    return 0;
+}
+
+Command line
+------------
+gcl -ide file.gcsf        Open the IDE
+gcl -run file.gcsf        Run GCL
+gcl -luarun file.lua      Run Lua
+gcl -pyrun file.py        Run Python
+gcl -help                 Show CLI help
+
+For more examples see the repository README.md and cheat sheet.md.

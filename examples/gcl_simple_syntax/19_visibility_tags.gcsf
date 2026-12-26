@@ -1,0 +1,16 @@
+#native <Stdio>
+
+// These tags are recognized by the editor and do not enforce access control.
+public int visible = 3;
+
+private int tagged = 4;
+
+inline int sum(int a, int b) {
+    return a + b;
+}
+
+int main() {
+    Stdio.printf("sum: {}\n", sum(visible, tagged));
+
+    return 0;
+}

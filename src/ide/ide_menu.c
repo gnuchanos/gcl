@@ -15,17 +15,17 @@ static void copy_fixed(char *dst, size_t dstsz, const char *src) {
 
 const char *g_menu_titles[] = { "File", "View", "Project", "Help", NULL };
 const char *g_menu_items[4][8] = {
-    { "Open File...", "Open Directory...", "Save", "Save As...", "Run", NULL },
-    { "Toggle Explorer", "Output", "Split On", "Settings...", "About", NULL },
-    { "New Project...", "Open Project...", "Connect Engine", "Run Project",
-      "Build Project...", "Stop Process", NULL },
+    { "Open File", "Open Directory", "Save", "Save As", "Run", NULL },
+    { "Toggle Explorer", "Output", "Split On", "Settings", "About", NULL },
+    { "New Project", "Open Project", "Run Project", "Build Project",
+      "Stop Process", NULL },
     { "Keyboard Shortcuts", NULL }
 };
 MenuAction g_menu_actions[4][8] = {
     { MACT_OPEN_FILE, MACT_OPEN_DIRECTORY, MACT_SAVE, MACT_SAVE_AS, MACT_RUN },
     { MACT_TOGGLE_EXPLORER, MACT_TOGGLE_OUTPUT, MACT_TOGGLE_SPLIT_VIEW, MACT_SETTINGS, MACT_ABOUT },
-    { MACT_NEW_PROJECT, MACT_OPEN_PROJECT, MACT_PREVIEW_PROJECT,
-      MACT_RUN_PROJECT, MACT_BUILD_PROJECT, MACT_STOP_PROCESS },
+    { MACT_NEW_PROJECT, MACT_OPEN_PROJECT, MACT_RUN_PROJECT,
+      MACT_BUILD_PROJECT, MACT_STOP_PROCESS },
     { MACT_HELP }
 };
 
@@ -52,21 +52,8 @@ void editor_run_program(Editor *ed) {
     /* use our own exe (gcl may not be in PATH) — ide.dll can no longer access g_gcl_argv */
     const char *self = getenv("GCL_EXE_PATH");
     if (!self || !self[0]) self = "gcl";
-    const char *ext = strrchr(CURP.path, '.');
-    const char *mode;
-    if (ext && strcmp(ext, ".lua") == 0) mode = "-luarun";
-    else if (ext && strcmp(ext, ".py") == 0) mode = "-pyrun";
-    else mode = "-run";
-    char cmd[4096];
-#ifdef _WIN32
-    /* cmd /c ""..."" 2>&1 — output is read asynchronously from the pipe */
-    snprintf(cmd, sizeof(cmd), "cmd /c \"\"%s\" %s \"%s\"\" 2>&1", self, mode, CURP.path);
-#else
-    snprintf(cmd, sizeof(cmd), "\"%s\" %s \"%s\" 2>&1", self, mode, CURP.path);
-#endif
-    /* Async process instead of synchronous popen: the IDE does not freeze, and the process
-       terminates when the IDE closes. There is no project.gclog for single-file Run -> logf = NULL. */
-    gcl_ide_proc_start(ed, cmd, CURP.path, NULL);
+    const char *argv[] = { self, "-run", CURP.path, NULL };
+    gcl_ide_proc_start_argv(ed, argv, CURP.path, NULL);
 }
 
 void menu_action_run(Editor *ed, MenuAction a) {
@@ -189,15 +176,10 @@ void menu_action_run(Editor *ed, MenuAction a) {
                     copy_fixed(ed->cwd, sizeof(ed->cwd), parent);
                     ed->expanded_count = 0;
                     tree_rescan(ed);
-                    if (editor_project_is_engine(ed))
-                        editor_preview_project(ed);
                 }
                 free(p);
             }
         } break;
-        case MACT_PREVIEW_PROJECT:
-            editor_preview_project(ed);
-            break;
         case MACT_RUN_PROJECT:
             if (ed->current_project[0]) editor_run_project(ed);
             else {
@@ -226,7 +208,11 @@ void menu_action_run(Editor *ed, MenuAction a) {
             }
             ed->status_msg_time = GetTime();
             break;
-        case MACT_HELP: ed->help_open = 1; break;
+        case MACT_HELP:
+            ed->help_open = 1;
+            ed->help_scroll = 0.0f;
+            ed->help_scroll_dragging = 0;
+            break;
         default: break;
     }
 }

@@ -1,7 +1,7 @@
 ﻿/*
  * complete_native.c â€” Native module API database (Â§4).
  *
- * Raylib/Raygui members are generated (complete_native_db.c). The Math/Stdio/Embed
+ * Raylib/Raygui members are generated (complete_native_db.c). The Math/Stdio
  * and native struct field lists (Â§4.5) are kept here by hand.
  *
  * The `ret` field is for chained completion:
@@ -71,23 +71,12 @@ static const GclNativeMember gcl_stdio_members[] = {
 };
 
 /* ------------------------------------------------------------------ */
-/* Embed                                                               */
-/* ------------------------------------------------------------------ */
-static const GclNativeMember gcl_embed_members[] = {
-    M_FUNC("Run",       "void",    "gcChar file",   "embed"),
-    M_FUNC("Stop",      "void",    "void",          "embed"),
-    M_FUNC("IsActive",  "int",     "void",          "embed"),
-    M_FUNC("GetValue",  "float64", "gcChar name",   "embed"),
-    M_FUNC("SendValue", "void",    "gcChar name, float64 value", "embed"),
-};
-
-/* ------------------------------------------------------------------ */
 /* Module table (generated from Raylib/Raygui tables)                   */
 /* ------------------------------------------------------------------ */
 /* The module table is initialized at runtime: because gcl_native_db_*_count is a
    `const int` variable (not a constant expression in C), it cannot be used in a static
    initializer. Therefore the table is filled via lazy init. */
-#define GCL_NATIVE_MODULE_COUNT 5
+#define GCL_NATIVE_MODULE_COUNT 4
 static GclNativeModule g_native_modules_table[GCL_NATIVE_MODULE_COUNT];
 static int g_native_modules_ready = 0;
 
@@ -101,21 +90,17 @@ static void gcl_native_ensure_table(void) {
     g_native_modules_table[1].members = gcl_stdio_members;
     g_native_modules_table[1].member_count =
         (int)(sizeof(gcl_stdio_members) / sizeof(gcl_stdio_members[0]));
-    g_native_modules_table[2].module = "Embed";
-    g_native_modules_table[2].members = gcl_embed_members;
-    g_native_modules_table[2].member_count =
-        (int)(sizeof(gcl_embed_members) / sizeof(gcl_embed_members[0]));
-    g_native_modules_table[3].module = "Raylib";
-    g_native_modules_table[3].members = gcl_native_db_Raylib;
-    g_native_modules_table[3].member_count = gcl_native_db_Raylib_count;
-    g_native_modules_table[4].module = "Raygui";
-    g_native_modules_table[4].members = gcl_native_db_Raygui;
-    g_native_modules_table[4].member_count = gcl_native_db_Raygui_count;
+    g_native_modules_table[2].module = "Raylib";
+    g_native_modules_table[2].members = gcl_native_db_Raylib;
+    g_native_modules_table[2].member_count = gcl_native_db_Raylib_count;
+    g_native_modules_table[3].module = "Raygui";
+    g_native_modules_table[3].members = gcl_native_db_Raygui;
+    g_native_modules_table[3].member_count = gcl_native_db_Raygui_count;
     g_native_modules_ready = 1;
 }
 
 static const char *const gcl_module_names[] = {
-    "Math", "Stdio", "Embed", "Raylib", "Raygui", NULL
+    "Math", "Stdio", "Raylib", "Raygui", NULL
 };
 
 const char *const *gcl_native_module_names(void) {

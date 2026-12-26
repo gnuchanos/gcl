@@ -1,32 +1,14 @@
 # GCL
 
-GCL is GnuchanOS's own language, and this repository is everything that makes it
-work: the interpreter, the IDE, the standard modules, and the bindings that let
-GCL, Lua and Python all drive the same raylib window. If you only want to run
-something, skip to [Running](#running) at the bottom. The rest of this file is
-the reference.
-
-A word on the structure, because it is not the shape people expect. There are
-four surfaces here and they are deliberately separate:
-
-- **GCL + Raylib** — the language and its native modules (this is the main one).
-- **Lua + LuaRaylib** — a real Lua 5.4 with a raylib binding.
-- **Python + PyRaylib** — a real Python 3.14 with a raylib binding.
-- **The GCL language itself** — the syntax, the types, the preprocessor.
-
-They can all run at once and talk to each other; the pong demo in `examples/`
-does exactly that, with GCL as the referee and a Lua window playing against a
-Python window. That is why the bindings get their own sections below.
-
----
+GCL is a C-like interpreted language with native modules, an integrated editor,
+and project bundling. Programs use the `.gcsf` extension.
 
 # 1. GCL + Raylib
 
 Raylib is the whole reason GCL exists in its current form. The IDE is a raylib
-program, the demo is a raylib program, and every graphics module is built on
-top of it. Raylib itself sits on GLFW, and this build uses GLFW's **X11**
-backend, so the window is an X11 window — not because any of this code talks to
-Xlib, but because that is the platform GLFW was built for here.
+program, and the graphics modules are built on top of it. The Linux build uses
+GLFW with X11 and OpenGL development libraries. The Windows build uses the
+Windows toolchain and window backend.
 
 Pull it in with:
 
@@ -130,8 +112,8 @@ Booleans and result codes need no conversion; they arrive as `0` or `1`, so
 ## The wrapper modules
 
 Raylib alone gives you drawing primitives. The interesting stuff is in the
-modules built on top of it, and this is where the demo (`examples/fps_first_demo/`)
-gets its features. Each is its own `#native`.
+modules built on top of it. See `examples/fps_example/` for the FPS range.
+Each module is loaded with its own `#native` directive.
 
 ### `RaylibFPS` — first-person camera and movement
 
@@ -197,7 +179,7 @@ push a capsule that has ended up inside back out.
 RaylibSimpleLight.SunLight SUN = RaylibSimpleLight.CreateSun(Raylib.WHITE);
 SUN.Rotate = { 0, 0, 90 };
 
-RaylibSimpleLight.SunLight light = RaylibSimpleLight.CreatePointLight(
+RaylibSimpleLight.PointLight light = RaylibSimpleLight.CreatePointLight(
     Raylib.RED, SUN, 5, 5, 0);      // colour, sun, x, y, z
 
 // in the loop:
@@ -216,6 +198,7 @@ turns every white texel yellow.
 ```
 #native <RaylibShader>
 
+// Call after Raylib.InitWindow has opened the graphics context.
 int glsl_ver = Raylib.GetGLSLVersion();
 gcChar vs = "lighting.vs";
 gcChar fs = "lighting.fs";
@@ -229,8 +212,8 @@ Raylib.BeginShaderMode(shader);
 Raylib.EndShaderMode();
 ```
 
-The two shader pairs exist because GLSL 3.30 and 1.20 are not a version number
-apart: 1.20 uses `attribute`/`varying`, `texture2D()` and `gl_FragColor`, none
+The shader filenames above are examples. Supply compatible shader files in
+the project assets or use explicit paths. GLSL 3.30 and 1.20 differ: 1.20 uses `attribute`/`varying`, `texture2D()` and `gl_FragColor`, none
 of which 3.30 accepts. One file cannot speak both. `GetGLSLVersion()` returns
 120 / 330 / 100 / 300, and you pick the variant to match what the context
 really gave you. This matters on old Intel graphics (GMA X3100 and the like,
@@ -242,8 +225,8 @@ the scene draws nothing at all.
 ```
 #native <RaylibSkybox>
 
-RaylibSKYBOX.Skybox sky = RaylibSKYBOX.CreateSimpleSkybox();
-sky.DailyCycle = RaylibSKYBOX.night;
+RaylibSkybox.Skybox sky = RaylibSkybox.CreateSimpleSkybox();
+sky.DailyCycle = RaylibSkybox.night;
 sky.cloudON = true;
 sky.CloudSpeed = 0.05;
 
@@ -267,9 +250,11 @@ fogy.Height = 30.0f;
 fogy.Falloff = 0.5f;
 ```
 
-The fog module draws nothing by itself. It writes uniforms into the terrain's
-own shader, so it has to be called **inside** `BeginShaderMode` — call it
-outside and there is no current program to write to, and nothing happens.
+The fog module writes uniforms to a compatible shader. It uses the selected
+lighting shader when available and otherwise the most recently created simple
+shader. Call `fogy.Update()` or `fogy.Draw()` to apply its settings, then draw
+the terrain with that shader. The fragment shader must implement the fog
+uniforms.
 
 ### `RaylibSimpleWater` — a water surface
 
@@ -289,9 +274,8 @@ water.Draw();
 water.DrawUnderwaterEffect();
 ```
 
-The water is geometry only (surface + floor). Whether you are swimming, and the
-thresholds, live in `RaylibFPS` — so the moment the screen says "you are
-swimming" and the moment the physics agrees cannot drift apart.
+The water module loads an OBJ and renders the surface and floor with its own
+shader. Swimming state and thresholds are handled by `RaylibFPS`.
 `DrawUnderwaterEffect` is a 2D overlay that only appears when the camera is below
 the surface; it has to be called **after** `EndMode3D`, or it would take the 3D
 perspective and slide around as you turn.
@@ -326,6 +310,7 @@ code, and out-parameters come back through `Last*` accessors.
 Raylib.Rectangle bounds = { 10, 10, 200, 30 };
 Raygui.GuiButton(bounds, "click me");
 
+float value = 50;
 Raygui.GuiSlider(bounds, "left", "right", value, 0, 100);
 float changed = Raygui.LastFloat();       // the value the user dragged to
 ```
@@ -344,286 +329,53 @@ The out-parameter slots are `LastInt`, `LastFloat`, `LastBool`, `LastV2X/Y`,
 
 ---
 
-# 3. Lua + LuaRaylib + LuaRaygui
-
-There is a real Lua 5.4 in here, with two C modules: `LuaRaylib` and
-`LuaRaygui`. A project keeps its Lua in `scripts/main.lua`, and
-`Embed.Run(type="lua")` launches it as `gcl -luarun scripts/main.lua`. You can
-also run one by hand:
-
-```
-gcl -luarun scripts/main.lua
-```
-
-`LuaRaylib` sets a global table called `raylib`. Everything is a plain Lua call
-and the values come back as real Lua values — booleans are booleans, strings are
-strings, and some calls return more than one value.
-
-```
-local raylib = require("LuaRaylib")   -- or just use the raylib global
-
-raylib.InitWindow(800, 600, "hello")
-raylib.SetTargetFPS(60)
-
-while not raylib.WindowShouldClose() do
-    raylib.BeginDrawing()
-    raylib.ClearBackground(raylib.Color(0, 0, 0, 255))
-    raylib.DrawCircleV(400, 300, 40, raylib.RED)
-    raylib.EndDrawing()
-end
-
-raylib.CloseWindow()
-```
-
-This is where LuaRaylib differs from the GCL module, and the differences are
-worth knowing before you port anything:
-
-**Colours are still packed integers.** `raylib.RED`, `raylib.WHITE` and the rest
-are the same `R | G<<8 | B<<16 | A<<24` numbers, and `raylib.Color(r, g, b, a)`
-builds one. `raylib.Fade(c, a)` and `raylib.ColorAlpha(c, a)` adjust one. The
-`raylib.Color` constructor is here as well, so both routes work.
-
-**`Rectangle` is userdata with fields.** It is not four loose numbers. Build it
-with `raylib.Rectangle(x, y, w, h)` and read or write `.x`, `.y`, `.w`, `.h`. It
-is passed as a single value to the drawing and raygui functions.
-
-```
-local box = raylib.Rectangle(10, 20, 100, 50)
-box.x = 30
-raylib.DrawRectangleRec(box, raylib.RED)
-```
-
-**`Vector2`, `Vector3`, `Camera2D` and `Camera3D` are tables.** A `Camera3D`
-has `position`, `target` and `up` sub-tables (each with x/y/z), plus `fovy` and
-`projection`. The camera functions read them field by field:
-
-```
-local cam = raylib.Camera3D()
-cam.position.z = 10
-raylib.BeginMode3D(cam)
-```
-
-**Calls return real values.** `raylib.GetMousePosition()` returns two numbers,
-`raylib.IsKeyDown(...)` returns a boolean, `raylib.GetClipboardText()` returns a
-string. There are no `Last*` accessors here; you do not need them.
-
-The surface covers window and core, cursor, drawing modes, timing, shaders, the
-file system, random, input (keyboard, mouse, gamepad, touch, gestures), 2D
-shapes, textures and images, text and fonts, the basic 3D primitives and audio.
-It is not the full thousand-member set the GCL module has, but it is the part
-you actually draw a game with.
-
-`LuaRaygui` gives you the same GUI as the GCL side, as a global `raygui` table.
-It **shares** the `Rectangle` type with `LuaRaylib` (they agree on the userdata
-metatable), so a rectangle you built for raylib goes straight into raygui:
-
-```
-raygui.GuiButton(raylib.Rectangle(10, 10, 120, 30), "press")
-local v = raygui.GuiSlider(box, "min", "max", value, 0, 100)   -- returns the new value
-```
-
-Controls that take an out-parameter **return it**, so there is no `Last*` step:
-`GuiSlider` returns the value, `GuiCheckBox` returns the checked state,
-`GuiComboBox` returns the active index, `GuiTextBox` returns the edited string.
-
----
-
-# 4. Python + PyRaylib + PyRaygui
-
-There is also a real Python 3.14, with two extension modules: `raylib` and
-`raygui`. A project keeps its Python in `scripts/main.py`, and
-`Embed.Run(type="python")` launches it as `gcl -pyrun scripts/main.py`. By hand:
-
-```
-gcl -pyrun scripts/main.py
-```
-
-The module is imported the normal way and everything is a normal Python call.
-
-```
-import math
-import raylib
-
-raylib.InitWindow(800, 600, "hello")
-raylib.SetTargetFPS(60)
-
-while not raylib.WindowShouldClose():
-    raylib.BeginDrawing()
-    raylib.ClearBackground(raylib.Color(0, 0, 0, 255))
-    raylib.DrawCircleV(400, 300, 40, raylib.RED)
-    raylib.EndDrawing()
-
-raylib.CloseWindow()
-```
-
-The mapping is the Pythonic one, and it is different from both the GCL and the
-Lua sides — again, worth knowing before you port:
-
-**`Rectangle`, `Vector2` and `Vector3` are tuples.** Not objects, not userdata.
-`raylib.Rectangle(x, y, w, h)` gives you `(x, y, w, h)`, and the drawing
-functions take that tuple directly.
-
-```
-box = raylib.Rectangle(10, 20, 100, 50)
-raylib.DrawRectangleRec(box, raylib.RED)
-```
-
-**`Camera2D` and `Camera3D` are dicts.** Position, target and up are themselves
-dicts with `x`/`y`/`z` (or `x`/`y`) keys:
-
-```
-cam = raylib.Camera3D()
-cam["position"]["z"] = 10
-raylib.BeginMode3D(cam)
-```
-
-**Colours are ints**, the same packed layout, and `raylib.Color(r, g, b, a)`
-builds one. `raylib.Fade`, `raylib.ColorAlpha`, `raylib.ColorFromHSV` and the
-rest return ints.
-
-**Returns are Python values.** Booleans are `True`/`False`, strings are `str`,
-tuples come back as tuples (`GetMousePosition` gives `(x, y)`, `GetWindowScaleDPI`
-gives `(x, y)`).
-
-**A few calls accept either shape.** `DrawCube` and `DrawCubeWires` take the
-position as a `(x, y, z)` tuple or a dict followed by width/height/length/colour,
-or as seven plain numbers. Both work.
-
-`PyRaygui` mirrors `LuaRaygui`: a `raygui` module, tuple rectangles, and
-controls that return their out-parameter rather than asking you to read a slot.
-
-```
-import raygui
-raygui.GuiButton((10, 10, 120, 30), "press")
-value = raygui.GuiSlider(box, "min", "max", value, 0, 100)
-```
-
----
-
-# 5. Sharing values between GCL, Lua and Python
-
-The three runtimes are **separate processes**, so they cannot share memory the
-usual way. They share values through a small memory-mapped store, and it is fast
-enough to use inside a game loop — the pong demo writes the ball position every
-frame and the other window reads it every frame, with no visible lag. (An
-earlier version of this used a file that was read, rewritten and renamed on
-every access; it stuttered and two processes could overwrite each other with
-stale data. The current version is one memory read plus a very short spinlock.)
-
-There are 64 slots. Each slot is a key and a value, and the value is a string —
-so in practice it is numbers that round-trip cleanly.
-
-From GCL:
-
-```
-#native <Embed>
-
-Embed.Run(type="lua");                    // spawn gcl -luarun scripts/main.lua
-Embed.Run(type="python");                 // spawn gcl -pyrun  scripts/main.py
-
-Embed.SendValue(type="lua", name="score", value=42);
-double s = Embed.GetValue(type="python", name="score");
-
-Embed.IsActive(type="lua");               // 1 or 0
-Embed.Stop(type="lua");                   // wait for it to exit
-```
-
-From Lua:
-
-```
-gcl.init()
-gcl.set_state("paddle_y", paddle_y)
-local ball_x = gcl.get_state("ball_x")    -- a number, or nil if unset
-```
-
-From Python:
-
-```
-import gcl
-gcl.init()
-gcl.set_state("paddle_y", float(paddle_y))
-ball_x = gcl.get_state("ball_x")          # a float, or None if unset
-```
-
-The store's path comes from the `GCL_SHARED_FILE` environment variable, which
-the parent sets for its children. `GetValue` returns a `double`, so a value that
-is not a number is parsed with `atof` on the way back — stick to numbers.
-
-One limit: **one process per runtime type.** Lua and Python can run together,
-but not two Luas.
-
-The full worked example is `examples/demo_pong_lua_vs_python/`: `main.gcsf` is a
-GCL referee that owns a 1600×600 playfield and the ball; `scripts/main.lua` and
-`scripts/main.py` each draw one half and run their own paddle. The ball really
-does cross from one window into the other, because both are drawing the same
-ball of the same playfield from two different origins.
-
----
-
-# 6. The GCL language
+# The GCL language
 
 The rest of this file is the language. Source files use the `.gcsf` extension.
 
 GCL is C with a few things bolted on: `gcChar` strings that carry their own
 length, sized types whose width is in the name (`int8`, `float32`), a `printf`
-that uses `{}`, and native modules pulled in with `#native`. There is no
-compiler backend — the lexer and parser build an AST and the runner walks it.
-So it is an interpreter, and that one fact explains most of the quirks below:
-every value lives in a `double` at run time, and the declared type only exists
-to clamp the value on the way in. Keep that in mind and the overflow behaviour
-stops being surprising.
+that uses `{}`, and native modules pulled in with `#native`. The GCL runner walks
+the AST produced by the lexer and parser. The separate C tooling is described
+below. In the runner, numeric values use `double`, and declared numeric types
+control conversion and clamping.
 
 ## Running it
 
 ```
 gcl -ide [file]                 open the IDE (the default with no arguments)
 gcl -run file.gcsf [args...]    run a script; extra args land in main(argc, argv)
-gcl -luarun file.lua            run a Lua script
-gcl -pyrun  file.py             run a Python script
-gcl -engine project.gcdata      open the standalone GCL game engine
 run file.gcsf [args...]         same as gcl -run
-luarun file.lua                 same as gcl -luarun
-pyrun file.py                   same as gcl -pyrun
-gcl -build project.gcdata [-o dir]   build a project into an executable
-gcl -new path [--lua] [--luarun] [--python] [--pyraylib]   scaffold a project
+gcl -test [file|directory]      analyze C sources on Linux
+gcl -crun [file] [args...]      analyze and run C on Linux
+gcl -cbuild [file] [-o path]    analyze and build C on Linux
+gcl -help                       show all commands
+gcl -export project --list-presets
+gcl -export project --preset linux-x86_64 [--templates dir] [-o dir]
+gcl -export project --preset browser-wasm32 [--templates dir] [-o dir]
+gcl -build project.gcdata [-o dir]   build with the current runtime
+gcl -new path [--raylib|--no-raylib]
 ```
-
-The standalone `run`, `luarun` and `pyrun` commands are installed alongside
-`gcl` by `python3 src/makefile.py install`. If a different command already
-occupies one of those names in the install directory, installation stops rather
-than replacing it.
-
-In the engine, orbit with the middle mouse button, pan with Shift+middle
-mouse, and zoom with the wheel. Press `P` to create or move the FPS start marker
-to the editor camera focus and save it to `project.gcdata`. Press `F5` to
-playtest from that marker; when no marker exists, playtest starts at the scene
-focus. Use WASD to move, Shift to run, and the mouse to look around. Press `F5`
-to return to editing; Escape closes the engine. This initial playtest has no
-collision, gravity, or jumping yet.
-
-The resizable engine window uses GNU FreeMono with a default UI size of 28 and
-the Purple theme.
-The top toolbar's **Settings** button opens the Inspector's Settings tab; font
-size, theme, game-window size, and render size are configurable there. The
-Scene Tree has
-separate `3D` and `2D` views. The 2D view previews a centered,
-resolution-aware canvas with the scene rendered from the FPS start marker's
-head/camera angle (or the editor view when no marker exists), so UI placement
-can be judged against the gameplay view. 2D UI node placement is not
-implemented yet.
-In the 3D view, select a node to edit its Transform; changes are saved to the
-project. The Inspector's Signals tab is a placeholder (there is no signal
-runtime yet).
-
-Settings persist with the project: UI font size, Dark/Purple/Orange/Blue
-theme, game-window dimensions, and render dimensions. Render size controls the 2D
-canvas and playtest render target; game-window size controls the playtest
-window. Viewport grid visibility and orbit sensitivity remain session-only.
 
 Without `-debug` the runtime stays quiet — errors still go to stderr, the trace
 output does not. If the executable finds a `.gcBundle` next to itself (the
 output of `-build`), it runs the `main.gcsf` inside it instead of opening the
 IDE.
+
+## IDE command palette and documentation
+
+Open the IDE with `gcl -ide` or pass a file with `gcl -ide file.gcsf`.
+Press **Ctrl+R** to open the command palette. Type `doc` to see the
+`doc GCL` suggestions.
+
+Use the arrow keys to select a command. **Tab** completes the selected
+command, **Enter** runs it and **Esc** closes the palette. Documentation opens
+in a text tab. The palette also includes file, output, explorer and settings
+commands. **F5** runs the current file.
+
+The text reference live in `src/ide/docs/`. The build copies it to
+`assets/docs/` beside the executable so the IDE can open them from any
+working directory.
 
 ## Comments
 
@@ -698,8 +450,7 @@ wire up raylib quickly; if you are writing a real module, use `#native`.
 
 `#pragma commandline` re-launches the program in the OS terminal, so a `scanf`
 does not block forever under the IDE (which launches children without a
-console). It also sets `GCL_TERMINAL=1`, so any Lua or Python started afterwards
-opens its own window.
+console). It also sets `GCL_TERMINAL=1`.
 
 ## Types
 
@@ -819,9 +570,9 @@ You can give operators names with `typedef`:
 typedef && AND;
 typedef ~  NOT;
 
-number a = 10;
-number b = 30;
-number x = a XOR b;
+int a = 10;
+int b = 30;
+int x = a XOR b;
 ```
 
 After that the names behave like operators.
@@ -938,9 +689,52 @@ Stdio.closeFile(...);  Stdio.fileExists(...);  Stdio.deleteFile(...);
 Stdio.renameFile(...);  Stdio.fileSize(...);  Stdio.flushFile(...);
 ```
 
-Both `openFile` and `openfile` spellings are registered. Note that `readFile`
-returns the **size** of a file, not its contents; reading a file's text into a
-variable is not implemented yet.
+Both `openFile` and `openfile` are registered. `readFile(path_or_handle)`
+reads up to 65,535 bytes and returns the number read, or -1 on failure. Read
+the text through `Stdio.LastStringLen()` and `Stdio.LastStringByte(i)`. The
+buffer is reused by subsequent reads and stops at the first NUL when accessed
+as text. Opened handles can be passed to read, write, append and close.
+`Stdio.scanf` is handled by the GCL runner, which reads into the supplied
+variable.
+
+## Physics and voxels
+
+The native modules include the following additional facilities.
+
+- `#native <Box3D>` exposes `Init`, `Reset`, `AddBox`, `Step`,
+  `DrawBoxes`, `BodyCount`, `ContactCount`, `TreeHeight` and `WorkerCount`.
+  AddBox accepts a position and optional velocity. Step accepts a time step
+  greater than zero and at most 0.1 seconds. The wrapper tracks up to 512 boxes.
+  See [the physics benchmark](examples/raylib_3d_physics_benchmark/).
+- `#native <Voxel>` provides the chunk generation, meshing, block access,
+  lighting and save operations used by the Minecraft Indev example below.
+
+## C tooling
+
+On Linux, `gcl -test file` analyzes C sources using the C toolchain.
+A directory can also be passed to scan C files. For a GCL-only file, the
+command runs the GCL script. Hybrid files use `#c_include true` to include
+a C section. The GCL section is also run when present.
+
+`gcl -crun file` analyzes and runs C, and `gcl -cbuild file [-o path]`
+analyzes and builds an executable. Both also run any GCL section.
+The default C output path is `build/<source-name>`. These C commands are
+unsupported on Windows. See [the legacy examples](examples/gcl_legacy/).
+
+## Minecraft Indev example
+
+The `examples/minecraft_indev_gcl/` example uses GCL and Raylib with the
+native `Voxel` module. It includes chunk streaming, terrain and caves, ore
+veins, lighting, collision, block interaction, a hotbar and world saves.
+
+From the repository root, after building GCL, run
+
+```sh
+_temp/language-build/gnuLinux/gcl -run examples/minecraft_indev_gcl/main.gcsf
+```
+
+See the [example README](examples/minecraft_indev_gcl/README.md) for controls,
+save limits and the features still missing from the upstream Indev game.
 
 ## Projects
 
@@ -953,96 +747,71 @@ ProjectName/
     include/      .gcsf files for #include
     lib/          .gclib files
     out/          the executable and its .gcBundle after -build
-    scripts/      main.lua, main.py
     main.gcsf
     project.gcdata
+    export_presets.cfg
 ```
 
-`project.gcdata` is JSON. Only `project_name` really drives the build (it
-becomes the output name); `icon` is applied to the executable.
+`project.gcdata` is JSON. The CLI build reads `project_name` for the
+output name and uses `icon` when applying the executable icon. The scaffold
+also records runtime options and paths. Their presence does not make every
+field a build setting.
 
 ```
 gcl -build project.gcdata [-o dir]
 ```
 
-The build produces the executable and a `.gcBundle`, which packs the project
-and the runtime `Library/` into one file (it works like a Godot PCK). The IDE
-itself is not packed; only scripts and runtimes go in.
+The existing -build command packages the current GCL runtime. For another
+platform, use -export with a named preset from export_presets.cfg. Each preset
+selects a prebuilt export template containing that target's GCL executable and
+Library modules.
+
+    gcl -export project --list-presets
+    gcl -export project --preset linux-x86_64 --templates templates
+
+The exported directory contains the target executable and project_name.gcBundle.
+Keep output under .gcl_exports/ so export artifacts stay out of later bundles.
+Create a template with the matching CMake toolchain, then install it under
+templates/<template-name>. Browser exports produce an HTML page and require
+HTTP(S) hosting. See src/build/BUILD_API.md for the preset fields, template
+layout and C API.
 
 ## Environment variables
 
 | Variable | Purpose |
 | --- | --- |
-| `GCL_PROJECT_DIR` | project root; the Lua/Python children find their scripts through this |
-| `GCL_SHARED_FILE` | path to the shared value store (section 5) |
+| `GCL_PROJECT_DIR` | project root used for assets and source resolution |
+| `GCL_SHARED_FILE` | path to the shared value store |
 | `GCL_TERMINAL` | set to `1` under `#pragma commandline`; children open their own terminals |
 | `GCL_TERMINAL_CMD` | (Linux) override the terminal emulator used for spawning |
 | `GCL_EXE_PATH` | path to `gcl`; the IDE uses it to invoke `-run`/`-new`/`-build` |
+| `GCL_EXPORT_TEMPLATES_DIR` | parent directory containing platform export templates |
+| `GCL_MAX_CALL_DEPTH` | override the runner call-depth limit |
+| `GCL_MAX_LOOP_ITERATIONS` | override the loop iteration limit |
 
 ## Building GCL itself
 
-The build chain is `src/makefile.py`.
+GCL uses CMake and a C compiler. From the repository root:
 
-```
-cd src
-python3 makefile.py            # deps + build + headless tests
-python3 makefile.py raylib     # deps + build + the window/module tests (needs a display)
-python3 makefile.py all        # both
-python3 makefile.py install    # build and install gcl and the run/lua/python aliases
+```sh
+cmake -S . -B build
+cmake --build build --parallel
+ctest --test-dir build --output-on-failure
 ```
 
-It fetches Lua, a standalone CPython build and Raylib from source, compiles the
-interpreter, the modules and the IDE, and runs the headless test layers. On
-Linux it installs the X11 and OpenGL development packages Raylib's GLFW build
-needs through the distribution's package manager before building Raylib, and it
-prefers a user-local install under `~/.local` so a normal developer does not
-need sudo. On install it also writes a `.desktop` entry so the IDE appears in
-the launcher.
+The default configuration downloads pinned Raylib, Raygui and Box3D sources
+into `_temp/<platform>/` when missing. Linux graphics builds need X11 and
+OpenGL development libraries. Set `GCL_DEPS` to an existing dependency directory
+or disable fetching with `-DGCL_FETCH_DEPS=OFF`. A headless build can use
+`-DGCL_GRAPHICS=OFF`. Set `-DGCL_BOX3D=OFF` to omit Box3D.
 
-Build output lands under `_temp/language-build/<os>/`:
-
-```
-gcl
-Library/       Math, Stdio, Embed, Raylib, Raygui and the wrappers
-Library/Embeded/Lua_Runtime/     lua, LuaRaylib, LuaRaygui
-Library/Embeded/Python_Runtime/  Python, PyRaylib, PyRaygui, gcl, and the stdlib
-Programs/      ide
-Assets/        FreeMono.ttf
-```
-
-`gcl` itself stays small. The IDE is a separate library (`Programs/ide`) and the
-Lua and Python runtimes are loaded out of `Library/Embed`, so neither inflates
-the CLI binary. The IDE is a raylib program; it opens its own raylib window,
-which on this platform is an X11 window through GLFW.
-
-The build source lists retain the historical `_SRC/...` prefix, but the
-makefile removes that prefix before invoking the compiler. No `_SRC` symlink or
-junction is required in a fresh checkout.
+The output is in `build/bin/`, with native modules in `Library/` and the
+editor in `Programs/`. Use `cmake --install build --prefix <directory>` to
+stage the runtime layout. GCL itself requires no Lua or Python runtime.
 
 ## Continuous integration
 
-`.github/workflows/build.yml` builds the project on **Linux** and on
-**Windows** on every push and pull request, and can be started by hand from the
-Actions tab. It produces one artifact per platform: the whole output tree —
-`gcl`, `Library/` with every module, `Programs/ide`, `Assets/`.
-
-One thing in it is worth knowing, because it breaks a build on a fresh machine:
-
-- **Windows runs under the native Python**, not an MSYS one, because the
-  makefile asks `platform.system()` what it is building for and only a native
-  interpreter answers `Windows`. The MinGW toolchain (`gcc`, `mingw32-make`,
-  `dlltool`, `gendef`) is put on the runner's PATH by hand, because
-  `msys2/setup-msys2` keeps its `bin` inside the MSYS2 shell.
-
-The workflow caches `_temp/<os>/` — the downloaded Lua, CPython, Raylib and
-FreeFont — so a push that only touches a C source does not re-fetch all of it.
-Bump the `-v1` suffix on the cache key to force a clean fetch.
-
-The parser, completion, and language-golden test layers still reference
-`language/tests/` and `language/_SRC/`, which this repository does not carry.
-They are reported as `SKIPPED`, not `PASS`; a successful build with any skipped
-layers exits successfully but reports incomplete test coverage. The shared-state
-regression test and Lua/Python output smoke tests run in the headless target.
+The GitHub Actions workflow builds and tests Linux and Windows artifacts.
 
 ## Releasing
 
@@ -1060,9 +829,9 @@ with the tag `v<version>` (so `version.txt` containing `0.2.0` publishes
 full Linux tree as `gcl-linux-<version>.zip` and the Windows tree as
 `gcl-windows-<version>.zip`.
 
-**A push without a version bump publishes nothing.** The release job checks
-whether `v<version>` already exists and stops if it does, so ordinary pushes
-just build. Only an actual change to `version.txt` produces a release.
+The release job checks whether `v<version>` already exists. If it exists,
+the job leaves that release unchanged. If it does not exist, a successful
+workflow can publish it even when `version.txt` was unchanged in that push.
 
 A few consequences of that rule, so they are not surprises:
 
@@ -1079,18 +848,17 @@ A few consequences of that rule, so they are not surprises:
 A short honest list:
 
 - **No real 128-bit types.** `int128`/`uint128`/`float128` clamp to 64-bit/`double`.
-- **Everything is a `double` at run time.** Large integers lose precision once
+- **Numbers use `double` in the runner.** Large integers lose precision once
   they enter arithmetic, even though the literals print correctly.
 - **`#warning`/`#debug` never abort.** Only `#error` stops the build.
 - **`#extern`/`#register` support only a few calling shapes.**
-- **`readFile` returns a size, not contents.**
+- **`Stdio.readFile` uses a text buffer limited to 65,535 bytes per read.**
 - **`enum` has no explicit values.**
 - **`sizeof(array)` returns an element count, not bytes.**
 - **`const` is checked at run time**, not compile time.
 - **Undefined variables are a runtime error**, printed to stderr; the expression
-  evaluates to 0 and the program keeps going rather than stopping.
-- **One process per runtime type** in the Embed system — Lua and Python together
-  is fine, two Luas is not.
+  can be handled by the runtime error machinery.
+
 
 ## License
 

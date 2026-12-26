@@ -1,0 +1,23 @@
+#native <Stdio>
+
+const int LIMIT = 10;
+int counter = 0;
+
+int increment() {
+    global counter;
+
+    local scratch;
+    scratch = 1;
+
+    counter += scratch;
+    return counter;
+}
+
+int main() {
+    increment();
+    increment();
+
+    Stdio.printf("counter: {} limit: {}\n", counter, LIMIT);
+
+    return 0;
+}

@@ -10,12 +10,11 @@
  * kendini YENI bir terminal penceresinde yeniden baslatir. Boylece
  * Stdio.scanf girdi bekleyebilir ve IDE icinden de kullanilabilir.
  *
- * Ayrica GCL_TERMINAL=1 isaretlenir; Embed.Run(type="lua"/"python") alt
- * surecleri bu isareti gorup KENDI terminal pencerelerinde acilirlar.
+ * GCL_TERMINAL=1 terminal oturumunu isaretler.
  */
 
 #include "gcl_terminal.h"
-#include "gcl_terminal_spawn.h"   /* _SRC/include — ayri terminal baslatma */
+#include "gcl_terminal_spawn.h"
 
 #include <stdio.h>
 #include <stdlib.h>
@@ -225,7 +224,7 @@ static int gcl_terminal_relaunch(void) {
 #endif
 
 int gcl_terminal_enter(void) {
-    /* Alt surecler (Lua/Python) ayri terminal acsin diye isaretle. */
+
     term_env_set(GCL_TERMINAL_ENV, "1");
 
     /* Zaten yeniden baslatilan surecteyiz (artik yeni terminalin icinde) →

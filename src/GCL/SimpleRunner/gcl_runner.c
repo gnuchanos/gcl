@@ -8,6 +8,7 @@
  */
 
 #include "gcl_runner.h"
+#include "gcl_value_types.h"
 #include "gcl_parser.h"
 #include "gcl_error.h"
 #include "gcl_module.h"
@@ -16,6 +17,7 @@
    gerekir; tablo olmadan alan okumalari sessizce 0 donerdi. */
 #include "gcl_native_types.h"
 
+#include <stdint.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
@@ -23,6 +25,14 @@
 #include <math.h>
 #include <stdarg.h>
 #include <limits.h>   /* LLONG_MAX / LLONG_MIN - the finite-narrowing bounds in gcl_to_ll */
+#if defined(__APPLE__) && !defined(_WIN32)
+#include <mach-o/dyld.h>
+#endif
+#ifndef _WIN32
+#include <signal.h>
+#include <setjmp.h>
+#include <unistd.h>
+#endif
 
 /* -debug flag: enabled by `gcl -debug -run ...` (set by gcl_main.c).
    During a normal run runtime debug messages are NOT shown. */
@@ -89,10 +99,32 @@ static int  g_err_valid;     /* yakalanmayi bekleyen bir hata var mi? */
 static int  g_err_is_throw;  /* hata acik `throw` ile mi uretildi? */
 static int  g_unwinding;     /* 1 = govdeler hizli cikisa zorlanir */
 static int  g_try_depth;     /* kac `try` govdesi icindeyiz? */
+static GclSpan g_current_stmt_span;
 /* Bir sonraki raporlamaya eklenecek "= help:" satiri (bkz. runtime_errorf_hint).
    Yalnizca hata URETILIRKEN ile RAPORLANANA kadar yasar; `error_capture`
    tuketir, bu yuzden baska bir hataya sizamaz. */
 static const char *g_err_hint;
+/* A native extension is outside the interpreter's ordinary error channel.
+   Keep a small stack of signal guards so a native callback that re-enters GCL
+   does not overwrite its caller's recovery point. Faults are fatal to the
+   current GCL run: never resume the script after native state may be damaged. */
+#ifndef _WIN32
+#define GCL_NATIVE_GUARD_MAX 32
+typedef struct {
+    sigjmp_buf jump;
+    const char *module;
+    const char *member;
+    GclSpan span;
+} GclNativeGuard;
+static _Thread_local GclNativeGuard g_native_guards[GCL_NATIVE_GUARD_MAX];
+static _Thread_local volatile sig_atomic_t g_native_guard_depth;
+static volatile sig_atomic_t g_native_faulted;
+static struct sigaction g_native_old_actions[4];
+static const int g_native_signals[4] = { SIGSEGV, SIGBUS, SIGFPE, SIGILL };
+static int g_native_handlers_installed;
+#else
+static int g_native_faulted;
+#endif
 
 /* ---------- runtime tanilama HAVUZU (TURN 50) ----------
 
@@ -251,6 +283,109 @@ static void runtime_errorcf(GclDiagCode code, GclSpan span, const char *fmt, ...
     error_capture(msg, code, span, 0);
 }
 
+#ifndef _WIN32
+static void native_signal_handler(int sig) {
+    sig_atomic_t depth = g_native_guard_depth;
+    if (depth > 0 && depth <= GCL_NATIVE_GUARD_MAX)
+        siglongjmp(g_native_guards[depth - 1].jump, sig ? sig : 1);
+
+    /* No interpreter/native call recovery point exists. Avoid stdio and
+       allocation in the signal handler; these fixed English messages are
+       async-signal-safe and deliberately contain no fault address. */
+    static const char message[] =
+        "GCL runtime error: process received a fatal native signal outside a guarded native call.\n";
+    (void)write(STDERR_FILENO, message, sizeof(message) - 1);
+    _exit(128 + (sig & 127));
+}
+
+static int native_handlers_install(void) {
+    if (g_native_handlers_installed) return 1;
+    struct sigaction action;
+    memset(&action, 0, sizeof(action));
+    action.sa_handler = native_signal_handler;
+    sigemptyset(&action.sa_mask);
+    for (int i = 0; i < 4; ++i) {
+        if (sigaction(g_native_signals[i], &action, &g_native_old_actions[i]) != 0) {
+            while (--i >= 0)
+                (void)sigaction(g_native_signals[i], &g_native_old_actions[i], NULL);
+            return 0;
+        }
+    }
+    g_native_handlers_installed = 1;
+    return 1;
+}
+
+static void native_handlers_restore(void) {
+    if (!g_native_handlers_installed) return;
+    for (int i = 0; i < 4; ++i)
+        (void)sigaction(g_native_signals[i], &g_native_old_actions[i], NULL);
+    g_native_handlers_installed = 0;
+}
+#endif
+
+/* Invoke every exported native member through this gate. The handler only
+   records a synchronous fault and jumps back here; formatting/reporting stays
+   in normal execution context. */
+static double native_invoke(GclSpan span, const char *module,
+                            const char *member, GclNativeFn fn,
+                            int argc, const char **argv) {
+    if (!fn || g_native_faulted) return 0.0;
+    if (span.line <= 0) span = g_current_stmt_span;
+#ifndef _WIN32
+    sig_atomic_t depth = g_native_guard_depth;
+    if (depth >= GCL_NATIVE_GUARD_MAX) {
+        g_native_faulted = 1;
+        int saved_try_depth = g_try_depth;
+        g_try_depth = 0;
+        runtime_errorcf(GCL_E_SEM_RUNTIME, span,
+                        "native call %s.%s exceeded the supported nested call depth",
+                        module ? module : "<module>", member ? member : "<member>");
+        g_try_depth = saved_try_depth;
+        g_unwinding = 1;
+        return 0.0;
+    }
+    GclNativeGuard *guard = &g_native_guards[depth];
+    guard->module = module;
+    guard->member = member;
+    guard->span = span;
+    g_native_guard_depth = depth + 1;
+    int fault = sigsetjmp(guard->jump, 1);
+    if (fault == 0) {
+        double result = fn(argc, argv);
+        g_native_guard_depth = depth;
+        return result;
+    }
+    g_native_guard_depth = depth;
+    g_native_faulted = 1;
+    const char *signal_name = "fatal signal";
+    const char *cause = "native code performed an invalid operation";
+    if (fault == SIGSEGV) {
+        signal_name = "SIGSEGV";
+        cause = "native code accessed invalid or expired memory";
+    } else if (fault == SIGBUS) {
+        signal_name = "SIGBUS";
+        cause = "native code made an invalid memory access or alignment operation";
+    } else if (fault == SIGFPE) {
+        signal_name = "SIGFPE";
+        cause = "native code performed an invalid arithmetic operation";
+    } else if (fault == SIGILL) {
+        signal_name = "SIGILL";
+        cause = "native code attempted to execute an invalid instruction";
+    }
+    int saved_try_depth = g_try_depth;
+    g_try_depth = 0; /* a native crash is fatal, not a catchable language error */
+    runtime_errorcf(GCL_E_SEM_RUNTIME, span,
+                    "native call %s.%s terminated with %s: %s; the GCL run was stopped",
+                    module ? module : "<module>", member ? member : "<member>",
+                    signal_name, cause);
+    g_try_depth = saved_try_depth;
+    g_unwinding = 1;
+#else
+    return fn(argc, argv);
+#endif
+    return 0.0;
+}
+
 #ifdef _WIN32
 #include <windows.h>
 #include <io.h>
@@ -269,6 +404,7 @@ typedef struct Var {
     char *str;          /* string ise */
     int is_string;
     char *decl_type;    /* declared type (gcChar, char, int, ...) */
+    int array_inner;
     int array_size;     /* 0=not an array, -1=empty char[], N=char[N] */
     int is_pointer;     /* char *ptr */
     int is_const;       /* 1=const variable (cannot be assigned) */
@@ -330,8 +466,22 @@ typedef struct NativeModule {
     struct NativeModule *next;
 } NativeModule;
 
+/* Cache only successful lookups. The generation changes whenever the
+   variable list changes, so shadowing and scope exits cannot leave stale pointers. */
+typedef struct {
+    uintptr_t key;
+    Var *var;
+    unsigned long generation;
+} VarCacheEntry;
+
+#define VAR_CACHE_SIZE 64
+
 typedef struct GclEnv {
     Var *vars;
+    unsigned long vars_generation;
+    int has_wide;
+    int has_quad;
+    VarCacheEntry var_cache[VAR_CACHE_SIZE];
     TypedefDef *typedefs;
     StructDef *structs;
     FuncDef *funcs;
@@ -351,11 +501,34 @@ typedef struct GclEnv {
 static void free_struct_members(GclStructValue *m);
 static GclStructValue *clone_struct_members(GclStructValue *m);
 static StructDef *find_struct(GclEnv *env, const char *name);
-static double truncate_to_declared_type(double val, const char *decl_type);
+
+static void env_vars_changed(GclEnv *env) {
+    if (++env->vars_generation == 0) {
+        memset(env->var_cache, 0, sizeof(env->var_cache));
+    }
+}
+
+static void env_link_var(GclEnv *env, Var *v) {
+    v->next = env->vars;
+    env->vars = v;
+    env_vars_changed(env);
+}
 
 static Var *env_find(GclEnv *env, const char *name) {
+    if (!env || !name) return NULL;
+    uintptr_t key = (uintptr_t)name;
+    size_t slot = ((key >> 4) ^ (key >> 11)) & (VAR_CACHE_SIZE - 1);
+    VarCacheEntry *entry = &env->var_cache[slot];
+    if (entry->var && entry->generation == env->vars_generation &&
+        entry->key == key && strcmp(entry->var->name, name) == 0)
+        return entry->var;
     for (Var *v = env->vars; v; v = v->next) {
-        if (strcmp(v->name, name) == 0) return v;
+        if (strcmp(v->name, name) == 0) {
+            entry->key = key;
+            entry->var = v;
+            entry->generation = env->vars_generation;
+            return v;
+        }
     }
     return NULL;
 }
@@ -368,6 +541,7 @@ static void env_remove_var(GclEnv *env, const char *name) {
         Var *v = *pp;
         if (strcmp(v->name, name) == 0) {
             *pp = v->next;
+            env_vars_changed(env);
             if (v->name) free(v->name);
             if (v->str) free(v->str);
             if (v->decl_type) free(v->decl_type);
@@ -399,6 +573,7 @@ static void env_scope_exit(GclEnv *env, Var *mark) {
         Var *v = *pp;
         if (v->is_global) { pp = &v->next; continue; }
         *pp = v->next;
+        env_vars_changed(env);
         if (v->name) free(v->name);
         if (v->str) free(v->str);
         if (v->decl_type) free(v->decl_type);
@@ -422,8 +597,7 @@ static void env_set_num(GclEnv *env, const char *name, double val) {
         v = (Var *)calloc(1, sizeof(Var));
         if (!v) return;
         v->name = strdup(name);
-        v->next = env->vars;
-        env->vars = v;
+        env_link_var(env, v);
     }
     /* real overflow/clamp semantics for types like int8/uint8/.../float32 */
     v->num = truncate_to_declared_type(val, v->decl_type);
@@ -439,8 +613,7 @@ static void env_set_str(GclEnv *env, const char *name, const char *val) {
         v = (Var *)calloc(1, sizeof(Var));
         if (!v) return;
         v->name = strdup(name);
-        v->next = env->vars;
-        env->vars = v;
+        env_link_var(env, v);
     }
     if (v->str) free(v->str);
     v->str = strdup(val ? val : "");
@@ -453,252 +626,6 @@ static double env_get_num(GclEnv *env, const char *name) {
     if (!v) return 0.0;
     if (v->is_string && v->str) return atof(v->str);
     return v->num;
-}
-
-/* Narrow `val` to a long long with a DEFINED result for inf/nan, and with the
-   DECLARED type's own bounds wherever the C conversion is undefined.
-
-   Two regimes, and the line between them is exactly where C stops defining the
-   answer (TURN 43):
-
-   1. -2^63 <= val < 2^63 -- `(long long)val` is DEFINED, so GCL follows C and
-      nothing here interferes: the caller's cast performs the C conversion, so
-      `int8 = 200` is -56, `uint8 = -1` is 255, `uint64 = -1` is 2^64-1.
-   2. |val| >= 2^63 -- `(long long)val` is UNDEFINED BEHAVIOUR (on x86-64
-      cvttsd2si yields INT64_MIN, so a POSITIVE overflow came back NEGATIVE).
-      TURN 31 clamped here, but only to `long long`, and the declared type's
-      cast then took the LOW BITS of that clamp: the sign-flip TURN 31 removed
-      at int64 survived one level down -- `char x = 1e30` printed -1 and
-      `int x = 1e30` printed -1 -- while `uint64 x = -1e30` printed
-      +9.2233720368547758e+18 instead of 0. The clamp now uses the DECLARED
-      TYPE's own bounds, so a value too large for its type saturates to that
-      type's ceiling: `int8 = 1e30` is 127, `int = 1e30` is 2147483647,
-      `uint64 = -1e30` is 0.
-
-   Non-finite (inf/nan) narrows to 0: the GCL3008 diagnostic is what reports the
-   error, the stored value only has to be predictable. Float/double targets are
-   NOT affected -- they keep IEEE inf/nan (see the float branches).
-
-   2^63 is written as a double ON PURPOSE: it is exactly representable, while
-   the integer constant LLONG_MAX (2^63-1) would round back UP to 2^63 as a
-   double and make the comparison useless. `val < -2^63` (not <=) because -2^63
-   itself IS representable in long long and belongs to regime 1. */
-#define GCL_LL_TWO63      9223372036854775808.0    /*  2^63 exact, as a double */
-#define GCL_LL_NEG_TWO63 (-9223372036854775808.0)  /* -2^63 exact, as a double */
-
-/* The declared integer type's own floor and ceiling, carried as the long long
-   BIT PATTERN that saturates to it. Unsigned 64-bit types are why the ceiling
-   is a pattern and not a value: the largest uint64 has no positive long long
-   spelling, so its ceiling is -1 (all ones) and the caller's `(unsigned long
-   long)` cast turns it into 2^64-1 -- exactly as it does for a real value. */
-typedef struct {
-    long long lo;
-    long long hi;
-} GclIntBounds;
-
-/* 1 when `decl_type` is an integer type this runner narrows; `out` then holds
-   its bounds. A type that is NOT an integer (float, double, gcChar, a struct, a
-   typedef alias) answers 0 and is narrowed by its own branch instead. */
-static int int_type_bounds(const char *decl_type, GclIntBounds *out) {
-    if (!decl_type || !decl_type[0]) return 0;
-    /* signed -- as wide as the C type the matching branch down below casts to */
-    if (strcmp(decl_type, "int8") == 0)  { out->lo = -128L;   out->hi = 127L;   return 1; }
-    if (strcmp(decl_type, "int16") == 0) { out->lo = -32768L; out->hi = 32767L; return 1; }
-    if (strcmp(decl_type, "char") == 0)  { out->lo = -128L;   out->hi = 127L;   return 1; }
-    if (strcmp(decl_type, "int64") == 0 || strcmp(decl_type, "int128") == 0 ||
-        strcmp(decl_type, "long long") == 0 || strcmp(decl_type, "long long int") == 0) {
-        out->lo = LLONG_MIN; out->hi = LLONG_MAX; return 1;
-    }
-    if (strcmp(decl_type, "int32") == 0 || strcmp(decl_type, "int") == 0 ||
-        strcmp(decl_type, "long") == 0 || strcmp(decl_type, "long int") == 0 ||
-        strcmp(decl_type, "unsigned") == 0 || strcmp(decl_type, "unsigned int") == 0 ||
-        strcmp(decl_type, "unsigned long") == 0) {
-        /* The C basics AND their unsigned spellings. Every one of them is
-           narrowed through the SAME `(int)` cast below, so `unsigned int` is
-           32-bit here. Giving `unsigned` a real unsigned range is a SEPARATE
-           decision and cannot be made in this branch alone: regime 1 follows C,
-           and C says `(unsigned)-1` is 2^32-1, which the DEFINED path would
-           have to change too. Left as it is, on purpose. */
-        out->lo = -2147483648L; out->hi = 2147483647L; return 1;
-    }
-    if (strcmp(decl_type, "short") == 0 || strcmp(decl_type, "short int") == 0) {
-        out->lo = -32768L; out->hi = 32767L; return 1;
-    }
-    /* unsigned */
-    if (strcmp(decl_type, "uint8") == 0)  { out->lo = 0L; out->hi = 255L;        return 1; }
-    if (strcmp(decl_type, "uint16") == 0) { out->lo = 0L; out->hi = 65535L;      return 1; }
-    if (strcmp(decl_type, "uint32") == 0) { out->lo = 0L; out->hi = 4294967295L; return 1; }
-    if (strcmp(decl_type, "uint64") == 0 || strcmp(decl_type, "uint128") == 0) {
-        out->lo = 0L;
-        out->hi = -1L;   /* all ones -- 2^64-1 through the (unsigned long long) cast */
-        return 1;
-    }
-    return 0;
-}
-
-static long long gcl_to_ll(double val, const char *decl_type) {
-    if (!isfinite(val)) return 0;
-    if (val >= GCL_LL_NEG_TWO63 && val < GCL_LL_TWO63)
-        return (long long)val;                    /* regime 1: C is defined */
-    GclIntBounds b;
-    if (!int_type_bounds(decl_type, &b))
-        return val > 0 ? LLONG_MAX : LLONG_MIN;   /* not an integer type here */
-    return val > 0 ? b.hi : b.lo;                 /* regime 2: the declared type's bound */
-}
-
-/* TURN 34 - may the exact-lexeme mirror be kept for this literal?
-
-   `uint64`/`uint128` keep a mirror of the literal's EXACT text so that a value
-   beyond 2^53 can print its digits instead of a double's rounded ones (see the
-   declaration path below). Two gates decide whether keeping it is truthful.
-
-   1. The text must BE an integer spelling. A lexeme carrying a point, an
-      exponent or a suffix (`1e18`, `10.0`, `9007199254740993u`) is not one:
-      keeping it would print `1e18` for a `uint64` that stores
-      1000000000000000000 - the "one value, two texts" wart this gate exists to
-      prevent. Exponent literals only reach here at all because the lexer now
-      accepts them (TURN 33).
-
-   2. The written DIGITS must fit the type. The old gate compared the parsed
-      double against 2^63, and a double cannot answer this question: both
-      18446744073709551615 and 18446744073709551616 parse to the SAME double
-      2^64, yet only the first is a `uint64`; and 12345678901234567890 - a
-      perfectly good `uint64` - was dropped and printed as 1.2345678901234567e+19
-      even though it WAS stored exactly. So the comparison is a decimal
-      digit-string compare against the type's own ceiling.
-
-   `uint64` and `uint128` share that ceiling: the interpreter stores both through
-   the SAME 64-bit gate (`truncate_to_declared_type` casts both to
-   `unsigned long long`; the "128" in the name is aspirational - see
-   simple_doc.md), so a uint128 literal above 2^64-1 is saturated just like a
-   uint64 one and must not keep its mirror either. Negative values cannot reach
-   this function: the lexer only produces digits, and a leading '-' is a
-   separate unary operator. */
-#define GCL_UINT64_MAX_DIGITS "18446744073709551615"
-
-static int unsigned_mirror_digits_fit(const char *lex, const char *decl_type) {
-    if (!lex || !lex[0] || !decl_type) return 0;
-    if (strcmp(decl_type, "uint64") != 0 && strcmp(decl_type, "uint128") != 0) return 0;
-    /* (1) an integer spelling: decimal digits only */
-    for (const char *q = lex; *q; q++) {
-        if (*q < '0' || *q > '9') return 0;
-    }
-    /* (2) the value fits: compare digit strings; leading zeros are not significant */
-    const char *p = lex;
-    while (*p == '0') p++;
-    if (!*p) return 1;                       /* the value 0 */
-    const char *maxd = GCL_UINT64_MAX_DIGITS;
-    size_t len = strlen(p), maxlen = strlen(maxd);
-    if (len != maxlen) return len < maxlen;
-    return strcmp(p, maxd) <= 0;
-}
-
-/* THE single narrowing choke point: it is named in exactly ONE forward
-   declaration and every storage path in this file reaches it (declaration,
-   plain assignment, compound assignment, compound-literal leaves, struct
-   members, array elements, cast). A value is a double; this gives each declared
-   type its own width on top of it.
-
-   WIDTHS, stated here because three of the spellings are WIDER-NAMING THAN THE
-   STORAGE (TURN 43, documented in simple_doc.md):
-     int8/int16/int32/int64    REAL - 1/2/4/8 bytes, C conversion at regime 1
-     uint8/uint16/uint32/uint64 REAL
-     int128 / uint128          ALIASES of int64 / uint64. There is no 128-bit
-                               arithmetic in the interpreter - the stored value
-                               is an IEEE double, which is already only exact to
-                               2^53 - so a "128-bit" type would hold exactly the
-                               same bits as its 64-bit neighbour. They are
-                               accepted as spellings and narrowed identically.
-     float16 / float32         ALIASES of `float` (4 bytes)
-     float64 / double          the stored form itself
-     float128                  ALIAS of `double`
-     bool                      0/1
-   `int`/`long`/`short`/`char` and their unsigned spellings are C's basics; each
-   casts to the C type named in its branch (see int_type_bounds for the note on
-   `unsigned` being narrowed through `int`). */
-static double truncate_to_declared_type(double val, const char *decl_type) {
-    if (!decl_type || !decl_type[0]) return val;
-    /* bool → 0/1 */
-    if (strcmp(decl_type, "bool") == 0) return val != 0.0 ? 1.0 : 0.0;
-    /* signed integers. gcl_to_ll takes the type so that a value outside long
-       long saturates to THIS type's ceiling instead of taking the low bits of
-       a long long clamp. */
-    if (strcmp(decl_type, "int8") == 0) return (double)(signed char)gcl_to_ll(val, decl_type);
-    if (strcmp(decl_type, "int16") == 0) return (double)(short)gcl_to_ll(val, decl_type);
-    if (strcmp(decl_type, "int32") == 0) return (double)(int)gcl_to_ll(val, decl_type);
-    if (strcmp(decl_type, "int64") == 0) return (double)gcl_to_ll(val, decl_type);
-    if (strcmp(decl_type, "int128") == 0) return (double)gcl_to_ll(val, decl_type);
-    /* unsigned integers */
-    if (strcmp(decl_type, "uint8") == 0) return (double)(unsigned char)gcl_to_ll(val, decl_type);
-    if (strcmp(decl_type, "uint16") == 0) return (double)(unsigned short)gcl_to_ll(val, decl_type);
-    if (strcmp(decl_type, "uint32") == 0) return (double)(unsigned int)gcl_to_ll(val, decl_type);
-    if (strcmp(decl_type, "uint64") == 0) return (double)(unsigned long long)gcl_to_ll(val, decl_type);
-    if (strcmp(decl_type, "uint128") == 0) return (double)(unsigned long long)gcl_to_ll(val, decl_type);
-    /* float tipleri — float16/float32 collapse to a 4-byte float, and
-       float128 collapses to the 8-byte double that IS the storage. The
-       branches name them so the widths are stated in the code rather than
-       falling out of the default `return val`. */
-    if (strcmp(decl_type, "float") == 0 || strcmp(decl_type, "float32") == 0 || strcmp(decl_type, "float16") == 0)
-        return (double)(float)val;
-    if (strcmp(decl_type, "float64") == 0 || strcmp(decl_type, "double") == 0 ||
-        strcmp(decl_type, "float128") == 0)
-        return val;
-    /* B3 — C'nin TEMEL tam sayı tipleri. Eskiden yalnızca int8..int128 /
-       uint8..uint128 tanınıyordu; `int`/`long`/`short`/`char` listede yoktu ve
-       değer double olarak saklanıyordu: `int c = 7 / 2;` → 3.5 (C'de 3). */
-    if (strcmp(decl_type, "int") == 0 || strcmp(decl_type, "long") == 0 ||
-        strcmp(decl_type, "long int") == 0 || strcmp(decl_type, "unsigned") == 0 ||
-        strcmp(decl_type, "unsigned int") == 0 || strcmp(decl_type, "unsigned long") == 0)
-        return (double)(int)gcl_to_ll(val, decl_type);
-    if (strcmp(decl_type, "short") == 0 || strcmp(decl_type, "short int") == 0)
-        return (double)(short)gcl_to_ll(val, decl_type);
-    if (strcmp(decl_type, "char") == 0) return (double)(signed char)gcl_to_ll(val, decl_type);
-    if (strcmp(decl_type, "long long") == 0 || strcmp(decl_type, "long long int") == 0)
-        return (double)gcl_to_ll(val, decl_type);
-    return val;
-}
-
-/* The width, in bytes, of one stored value of a declared type -- the number
-   `sizeof(T)` reports (TURN 43).
-
-   It is derived from the SAME fact truncate_to_declared_type narrows with, and
-   that is the whole point of having it here: the runtime value is a double, and
-   each sized type keeps the C width of the cast it narrows through. So the
-   "128-bit" names report 8 and `float16` reports 4 -- see the WIDTHS note above
-   truncate_to_declared_type.
-
-   One table, so `sizeof(uint128)` cannot disagree with what a `uint128`
-   declaration actually stores. The list used to live inside the sizeof branch
-   of eval_expr and had drifted in exactly the two places you would expect: the
-   three "128-bit" names claimed 16 bytes while the interpreter stores 8, and
-   `float16` was missing altogether so it fell through to the double default.
-
-   Returns 0 for a name that is not a sized type (gcChar, a struct, a module
-   type, a typo); the caller keeps its own default. */
-static int decl_type_size(const char *t) {
-    if (!t || !t[0]) return 0;
-    if (strcmp(t, "bool") == 0 || strcmp(t, "char") == 0 ||
-        strcmp(t, "int8") == 0 || strcmp(t, "uint8") == 0) return 1;
-    if (strcmp(t, "short") == 0 || strcmp(t, "short int") == 0 ||
-        strcmp(t, "int16") == 0 || strcmp(t, "uint16") == 0) return 2;
-    /* `unsigned`/`unsigned long` are narrowed through `(int)` (see
-       int_type_bounds), so they are 4 here for the same reason. */
-    if (strcmp(t, "int") == 0 || strcmp(t, "int32") == 0 || strcmp(t, "uint32") == 0 ||
-        strcmp(t, "long") == 0 || strcmp(t, "long int") == 0 ||
-        strcmp(t, "unsigned") == 0 || strcmp(t, "unsigned int") == 0 ||
-        strcmp(t, "unsigned long") == 0 ||
-        strcmp(t, "float") == 0 || strcmp(t, "float32") == 0 ||
-        strcmp(t, "float16") == 0) return 4;
-    /* int128/uint128/float128 are ALIASES of the 8-byte types they narrow
-       through, so they report 8. `long double` has no narrowing branch at all
-       (it is not one of the lexer's sized type names), so a value declared that
-       way is simply the stored double -- also 8. */
-    if (strcmp(t, "long long") == 0 || strcmp(t, "long long int") == 0 ||
-        strcmp(t, "int64") == 0 || strcmp(t, "uint64") == 0 ||
-        strcmp(t, "int128") == 0 || strcmp(t, "uint128") == 0 ||
-        strcmp(t, "double") == 0 || strcmp(t, "float64") == 0 ||
-        strcmp(t, "float128") == 0 || strcmp(t, "long double") == 0) return 8;
-    return 0;
 }
 
 /* Build the struct member list (recursive nested struct) */
@@ -732,8 +659,7 @@ static void env_set_struct(GclEnv *env, const char *name, StructDef *def) {
         v = (Var *)calloc(1, sizeof(Var));
         if (!v) return;
         v->name = strdup(name);
-        v->next = env->vars;
-        env->vars = v;
+        env_link_var(env, v);
     }
     v->is_string = 0;
     if (v->str) { free(v->str); v->str = NULL; }
@@ -789,8 +715,7 @@ static void env_set_native_struct(GclEnv *env, const char *name, const GclNative
         v = (Var *)calloc(1, sizeof(Var));
         if (!v) return;
         v->name = strdup(name);
-        v->next = env->vars;
-        env->vars = v;
+        env_link_var(env, v);
     }
     v->is_string = 0;
     if (v->str) { free(v->str); v->str = NULL; }
@@ -932,7 +857,314 @@ typedef struct {
        fonksiyonun dondurdugu METIN kayboluyordu ve `printf("{}", greet())`
        0 yaziyordu. Sahibi bu Runner'dir; tuketiciler yalnizca OKUR. */
     char *return_str;
+    char return_exact[64];
+    int return_exact_kind; /* 1=signed, 2=unsigned, 3=binary128 */
+    const char *return_type;
 } Runner;
+
+/* GCC's binary128 arithmetic is available without linking quadmath. Load
+   quadmath only for decimal conversion and formatting when float128 is used. */
+#if defined(__SIZEOF_FLOAT128__)
+typedef __float128 GclQuad;
+typedef struct { GclQuad value; int quad; } GclQuadValue;
+typedef GclQuad (*GclQuadParse)(const char *, char **);
+typedef int (*GclQuadPrint)(char *, size_t, const char *, ...);
+typedef GclQuad (*GclQuadMod)(GclQuad, GclQuad);
+static GclQuadMod quad_mod_fn;
+static GclQuadParse quad_parse_fn;
+static GclQuadPrint quad_print_fn;
+static int quad_init(void) {
+    if (quad_parse_fn && quad_print_fn) return 1;
+#ifdef _WIN32
+    HMODULE lib = LoadLibraryA("libquadmath-0.dll");
+    if (!lib) return 0;
+    quad_parse_fn = (GclQuadParse)GetProcAddress(lib, "strtoflt128");
+    quad_print_fn = (GclQuadPrint)GetProcAddress(lib, "quadmath_snprintf");
+    quad_mod_fn = (GclQuadMod)GetProcAddress(lib, "fmodq");
+    if (!quad_parse_fn || !quad_print_fn || !quad_mod_fn) { FreeLibrary(lib); quad_parse_fn = NULL; quad_print_fn = NULL; }
+#else
+    void *lib = dlopen("libquadmath.so.0", RTLD_LAZY | RTLD_LOCAL);
+    if (!lib) return 0;
+    quad_parse_fn = (GclQuadParse)dlsym(lib, "strtoflt128");
+    quad_print_fn = (GclQuadPrint)dlsym(lib, "quadmath_snprintf");
+    quad_mod_fn = (GclQuadMod)dlsym(lib, "fmodq");
+    if (!quad_parse_fn || !quad_print_fn || !quad_mod_fn) { dlclose(lib); quad_parse_fn = NULL; quad_print_fn = NULL; }
+#endif
+    return quad_parse_fn && quad_print_fn;
+}
+
+static int is_quad_type(const char *type) { return type && !strcmp(type, "float128"); }
+static int quad_parse(const char *text, GclQuad *value) {
+    if (!text || !*text || !quad_init()) return 0;
+    char *end = NULL;
+    GclQuad q = quad_parse_fn(text, &end);
+    if (!end || end == text || (*end && strcmp(end, "f") && strcmp(end, "F"))) return 0;
+    *value = q;
+    return 1;
+}
+static int quad_format(GclQuad value, char text[64]) {
+    if (!quad_init()) return 0;
+    /* Find the shortest decimal that round-trips to the same binary128. */
+    for (int precision = 1; precision <= 36; precision++) {
+        if (quad_print_fn(text, 64, "%.*Qg", precision, value) <= 0) return 0;
+        if (quad_parse_fn(text, NULL) == value) return 1;
+    }
+    return 1;
+}
+static int quad_eval(GclExpr *e, Runner *r, GclQuadValue *out) {
+    if (!e) return 0;
+    if (e->kind == AST_EXPR_FLOAT) {
+        if (e->str && quad_parse(e->str, &out->value)) { out->quad = 0; return 1; }
+        return 0;
+    }
+    if (e->kind == AST_EXPR_VAR) {
+        Var *v = env_find(r->env, e->name);
+        if (!v || v->is_string) return 0;
+        out->quad = is_quad_type(v->decl_type);
+        if (out->quad) return quad_parse(v->str, &out->value);
+        out->value = (GclQuad)v->num;
+        return 1;
+    }
+    if (e->kind == AST_EXPR_ARRAY && e->left && e->left->kind == AST_EXPR_VAR) {
+        Var *v = env_find(r->env, e->left->name);
+        GclQuadValue index;
+        if (!v || !is_quad_type(v->decl_type) || !v->arr_strs ||
+            !quad_eval(e->right, r, &index) || index.value < 0 ||
+            index.value >= v->arr_count) return 0;
+        int i = (int)index.value;
+        if ((GclQuad)i != index.value) return 0;
+        out->quad = 1;
+        return quad_parse(v->arr_strs[i], &out->value);
+    }
+    if (e->kind == AST_EXPR_CAST && quad_eval(e->left, r, out)) {
+        if (is_quad_type(e->str)) out->quad = 1;
+        return 1;
+    }
+    if (e->kind == AST_EXPR_UNOP) {
+        if (!quad_eval(e->right, r, out)) return 0;
+        if (e->op == OP_SUB) out->value = -out->value;
+        else if (e->op == OP_NOT) { out->value = !out->value; out->quad = 0; }
+        else if (e->op != OP_ADD) return 0;
+        return 1;
+    }
+    if (e->kind != AST_EXPR_BINOP) return 0;
+    GclQuadValue a, b;
+    if (!quad_eval(e->left, r, &a) || !quad_eval(e->right, r, &b)) return 0;
+    out->quad = a.quad || b.quad;
+    switch (e->op) {
+        case OP_ADD: out->value = a.value + b.value; break;
+        case OP_SUB: out->value = a.value - b.value; break;
+        case OP_MUL: out->value = a.value * b.value; break;
+        case OP_DIV:
+            if (!b.value) {
+                if (out->quad) runtime_errorcf(GCL_E_SEM_DIV_ZERO, span_of_expr(e), "division by zero");
+                else return 0;
+                out->value = 0;
+            } else out->value = a.value / b.value;
+            break;
+        case OP_MOD:
+            if (!b.value) {
+                if (out->quad) runtime_errorcf(GCL_E_SEM_DIV_ZERO, span_of_expr(e), "modulo by zero");
+                else return 0;
+                out->value = 0;
+            } else {
+                if (!quad_mod_fn) return 0;
+                out->value = quad_mod_fn(a.value, b.value);
+            }
+            break;
+        case OP_EQ: out->value = a.value == b.value; break;
+        case OP_NE: out->value = a.value != b.value; break;
+        case OP_LT: out->value = a.value < b.value; break;
+        case OP_LE: out->value = a.value <= b.value; break;
+        case OP_GT: out->value = a.value > b.value; break;
+        case OP_GE: out->value = a.value >= b.value; break;
+        case OP_AND: out->value = a.value && b.value; break;
+        case OP_OR: out->value = a.value || b.value; break;
+        default: return 0;
+    }
+    return 1;
+}
+static void quad_store(Var *v, GclQuad value) {
+    char text[64];
+    if (!v || !quad_format(value, text)) return;
+    char *copy = strdup(text);
+    if (!copy) return;
+    free(v->str); v->str = copy; v->is_string = 0; v->num = (double)value;
+}
+static int quad_print_expr(GclExpr *e, Runner *r, char text[64]) {
+    GclQuadValue q;
+    return quad_eval(e, r, &q) && q.quad && quad_format(q.value, text);
+}
+#else
+static int is_quad_type(const char *type) { (void)type; return 0; }
+#endif
+
+/* Integer values wider than double's mantissa retain a canonical decimal
+   representation in Var.str / arr_strs. Arithmetic uses unsigned bits so
+   signed overflow never invokes C undefined behavior. */
+#if defined(__SIZEOF_INT128__)
+typedef unsigned __int128 GclWideBits;
+typedef struct { GclWideBits bits; int uns; int wide; } GclWide;
+
+static int is_wide_type(const char *type) {
+    return type && (!strcmp(type, "int128") || !strcmp(type, "uint128"));
+}
+
+static int wide_parse(const char *s, GclWide *out) {
+    if (!s || !*s) return 0;
+    int neg = *s == '-';
+    if (neg || *s == '+') s++;
+    int base = 10;
+    if (s[0] == '0' && (s[1] == 'x' || s[1] == 'X')) { base = 16; s += 2; }
+    GclWideBits n = 0, max = ~(GclWideBits)0;
+    int digits = 0;
+    while (*s) {
+        unsigned d;
+        if (*s >= '0' && *s <= '9') d = (unsigned)(*s - '0');
+        else if (*s >= 'a' && *s <= 'f') d = (unsigned)(*s - 'a' + 10);
+        else if (*s >= 'A' && *s <= 'F') d = (unsigned)(*s - 'A' + 10);
+        else break;
+        if (d >= (unsigned)base || n > (max - d) / (unsigned)base) return 0;
+        n = n * (unsigned)base + d;
+        s++; digits++;
+    }
+    while (*s == 'u' || *s == 'U' || *s == 'l' || *s == 'L') s++;
+    if (!digits || *s) return 0;
+    out->bits = neg ? (GclWideBits)0 - n : n;
+    out->uns = !neg && (n >> 127) != 0;
+    out->wide = (n >> 64) != 0;
+    return 1;
+}
+
+static void wide_format(GclWide value, char out[64]) {
+    char reverse[48];
+    int n = 0;
+    int negative = !value.uns && (value.bits >> 127);
+    GclWideBits mag = negative ? (GclWideBits)0 - value.bits : value.bits;
+    do { reverse[n++] = (char)('0' + mag % 10); mag /= 10; } while (mag);
+    int pos = 0;
+    if (negative) out[pos++] = '-';
+    while (n) out[pos++] = reverse[--n];
+    out[pos] = '\0';
+}
+
+static int wide_negative(GclWide v) { return !v.uns && (v.bits >> 127); }
+
+static int wide_eval(GclExpr *e, Runner *r, GclWide *out) {
+    if (!e) return 0;
+    if (e->kind == AST_EXPR_FLOAT) return wide_parse(e->str, out);
+    if (e->kind == AST_EXPR_VAR) {
+        Var *v = env_find(r->env, e->name);
+        if (!v || v->is_string) return 0;
+        if (is_wide_type(v->decl_type) && v->str && wide_parse(v->str, out)) {
+            out->uns = !strcmp(v->decl_type, "uint128"); out->wide = 1; return 1;
+        }
+        if (!v->decl_type || (!strstr(v->decl_type, "int") &&
+            strcmp(v->decl_type, "long") && strcmp(v->decl_type, "short") &&
+            strcmp(v->decl_type, "char"))) return 0;
+        if (!isfinite(v->num) || v->num < -9223372036854775808.0 ||
+            v->num >= 9223372036854775808.0 || floor(v->num) != v->num) return 0;
+        out->bits = (GclWideBits)(__int128)(long long)v->num;
+        out->uns = 0; out->wide = 0; return 1;
+    }
+    if (e->kind == AST_EXPR_ARRAY && e->left && e->left->kind == AST_EXPR_VAR) {
+        Var *v = env_find(r->env, e->left->name);
+        GclWide idx;
+        if (!v || !is_wide_type(v->decl_type) || !v->arr_strs ||
+            !wide_eval(e->right, r, &idx) || idx.bits >= (unsigned)v->arr_count) return 0;
+        if (!wide_parse(v->arr_strs[(size_t)idx.bits], out)) return 0;
+        out->uns = !strcmp(v->decl_type, "uint128"); out->wide = 1; return 1;
+    }
+    if (e->kind == AST_EXPR_CAST && wide_eval(e->left, r, out)) {
+        if (is_wide_type(e->str)) {
+            out->uns = !strcmp(e->str, "uint128"); out->wide = 1;
+        }
+        return 1;
+    }
+    if (e->kind == AST_EXPR_UNOP) {
+        if (!wide_eval(e->right, r, out)) return 0;
+        if (e->op == OP_SUB) out->bits = (GclWideBits)0 - out->bits;
+        else if (e->op == OP_BITNOT) out->bits = ~out->bits;
+        else if (e->op == OP_NOT) { out->bits = !out->bits; out->uns = 0; }
+        else if (e->op != OP_ADD) return 0;
+        return 1;
+    }
+    if (e->kind != AST_EXPR_BINOP) return 0;
+    GclWide a, b;
+    if (!wide_eval(e->left, r, &a) || !wide_eval(e->right, r, &b)) return 0;
+    out->wide = a.wide || b.wide;
+    out->uns = a.uns || b.uns;
+    GclWideBits x = a.bits, y = b.bits;
+    int neg_a = !out->uns && wide_negative(a), neg_b = !out->uns && wide_negative(b);
+    int less = neg_a != neg_b ? neg_a : x < y;
+    switch (e->op) {
+        case OP_ADD: out->bits = x + y; break;
+        case OP_SUB: out->bits = x - y; break;
+        case OP_MUL: out->bits = x * y; break;
+        case OP_DIV: case OP_MOD: {
+            if (!y) {
+                if (!out->wide) return 0;
+                runtime_errorcf(GCL_E_SEM_DIV_ZERO, span_of_expr(e), "integer division by zero");
+                out->bits = 0; break;
+            }
+            GclWideBits ax = neg_a ? (GclWideBits)0 - x : x;
+            GclWideBits by = neg_b ? (GclWideBits)0 - y : y;
+            GclWideBits z = e->op == OP_DIV ? ax / by : ax % by;
+            out->bits = (e->op == OP_DIV ? neg_a != neg_b : neg_a) ? (GclWideBits)0 - z : z;
+            break;
+        }
+        case OP_SHL: case OP_SHR:
+            if (y >= 128) {
+                runtime_errorcf(GCL_E_SEM_RUNTIME, span_of_expr(e), "invalid 128-bit shift");
+                out->bits = 0;
+            } else if (e->op == OP_SHL) out->bits = x << (unsigned)y;
+            else {
+                out->bits = x >> (unsigned)y;
+                if (neg_a && y) out->bits |= (~(GclWideBits)0) << (128 - (unsigned)y);
+            }
+            break;
+        case OP_BITAND: out->bits = x & y; break;
+        case OP_BITOR: out->bits = x | y; break;
+        case OP_BITXOR: out->bits = x ^ y; break;
+        case OP_EQ: out->bits = x == y; goto boolean;
+        case OP_NE: out->bits = x != y; goto boolean;
+        case OP_LT: out->bits = less; goto boolean;
+        case OP_LE: out->bits = less || x == y; goto boolean;
+        case OP_GT: out->bits = !less && x != y; goto boolean;
+        case OP_GE: out->bits = !less; goto boolean;
+        case OP_AND: out->bits = !!x && !!y; goto boolean;
+        case OP_OR: out->bits = !!x || !!y; goto boolean;
+        case OP_XOR: out->bits = (!!x) ^ (!!y); goto boolean;
+        default: return 0;
+    }
+    return 1;
+boolean:
+    out->uns = 0;
+    return 1;
+}
+
+static void wide_store(Var *v, GclWide w, const char *type) {
+    if (!v) return;
+    char text[64];
+    w.uns = type && !strcmp(type, "uint128");
+    wide_format(w, text);
+    char *copy = strdup(text);
+    if (!copy) return;
+    free(v->str); v->str = copy; v->is_string = 0;
+    v->num = w.uns ? (double)w.bits :
+        (wide_negative(w) ? -(double)((GclWideBits)0 - w.bits) : (double)w.bits);
+}
+
+static int wide_print_expr(GclExpr *e, Runner *r, char text[64]) {
+    GclWide w;
+    if (!wide_eval(e, r, &w) || !w.wide) return 0;
+    wide_format(w, text);
+    return 1;
+}
+#else
+static int is_wide_type(const char *type) { (void)type; return 0; }
+#endif
+
 
 /* ---------- Host API: modüllerden GCL'e GERİ ÇAĞRI (callback köprüsü) ----------
 
@@ -1021,9 +1253,8 @@ static double call_user_func(Runner *r, FuncDef *fd, GclExpr **args,
 
 static int host_call_gcl(void *host, const char *fn_name, int argc,
                          const GclHostArg *argv, double *ret) {
-    (void)host;
     if (ret) *ret = 0.0;
-    if (!fn_name || !g_active_runner) return -1;
+    if (!fn_name || !g_active_runner || !host || host != g_host_api.host) return -1;
     FuncDef *fd = find_func(g_active_runner->env, fn_name);
     if (!fd) return -1;
 
@@ -1404,6 +1635,44 @@ static void flatten_struct_members(GclStructValue *m, const char **argv,
     }
 }
 
+/* A C-style compound literal such as `(Raylib.Vector3){x, y, z}` is parsed
+   as an initializer-list AST, not as a named struct variable. Native modules
+   use a flattened scalar ABI, so append each initializer leaf just like the
+   corresponding declared struct fields. */
+static void flatten_native_init_list(GclExpr *init, Runner *r,
+                                     const char **argv, char (*numbuf)[64],
+                                     char (*chbuf)[2], int *ac, int cap) {
+    if (!init || !r || !argv || !numbuf || !chbuf || !ac || *ac >= cap) return;
+    if (init->kind == AST_EXPR_CAST && init->left) {
+        flatten_native_init_list(init->left, r, argv, numbuf, chbuf, ac, cap);
+        return;
+    }
+    if (init->kind != AST_EXPR_INIT_LIST) return;
+    for (int i = 0; i < init->arg_count && *ac < cap; ++i) {
+        GclExpr *item = init->args[i];
+        if (!item) continue;
+        if (item->kind == AST_EXPR_ASSIGN && item->right) item = item->right;
+        if (item->kind == AST_EXPR_INIT_LIST) {
+            flatten_native_init_list(item, r, argv, numbuf, chbuf, ac, cap);
+            continue;
+        }
+        int char_code = 0;
+        if (expr_is_char_value(item, r, &char_code)) {
+            chbuf[*ac][0] = (char)char_code;
+            chbuf[*ac][1] = '\0';
+            argv[*ac] = chbuf[*ac];
+            (*ac)++;
+        } else if (item->kind == AST_EXPR_STRING) {
+            argv[(*ac)++] = item->str ? item->str : "";
+        } else {
+            int idx = *ac;
+            snprintf(numbuf[idx], sizeof(numbuf[idx]), "%.17g", eval_expr(item, r));
+            argv[idx] = numbuf[idx];
+            (*ac)++;
+        }
+    }
+}
+
 /* #lib support removed */
 
 /* Find a module */
@@ -1591,6 +1860,18 @@ static double call_native_member(GclSpan call_span, const char *module_name,
             for (int j = 0; j < arg_count && ac < 255; j++) {
                 GclExpr *a = args[j];
                 if (!a) { argv[ac++] = ""; continue; }
+#if defined(__SIZEOF_FLOAT128__)
+                if (r->env->has_quad && a->kind != AST_EXPR_VAR && a->kind != AST_EXPR_ARRAY &&
+                    quad_print_expr(a, r, numbuf[ac])) {
+                    argv[ac] = numbuf[ac]; ac++; continue;
+                }
+#endif
+#if defined(__SIZEOF_INT128__)
+                if (a->kind != AST_EXPR_VAR && a->kind != AST_EXPR_ARRAY &&
+                    wide_print_expr(a, r, numbuf[ac])) {
+                    argv[ac] = numbuf[ac]; ac++; continue;
+                }
+#endif
                 /* `f(void)`: C'nin BOS parametre listesi. `void` bir degisken
                    degil, yer tutucudur; argüman olarak gecirilmez. Dokumante
                    edilen yazim tam olarak budur:
@@ -1598,6 +1879,12 @@ static double call_native_member(GclSpan call_span, const char *module_name,
                    Bu satir olmadan yer tutucu "undefined variable 'void'"
                    hatasi uretiyordu. */
                 if (a->kind == AST_EXPR_VAR && strcmp(a->name, "void") == 0) continue;
+                if (a->kind == AST_EXPR_INIT_LIST ||
+                    (a->kind == AST_EXPR_CAST && a->left &&
+                     a->left->kind == AST_EXPR_INIT_LIST)) {
+                    flatten_native_init_list(a, r, argv, numbuf, chbuf, &ac, 255);
+                    continue;
+                }
                 /* TEK KURAL (bkz. expr_is_char_value): char tipli argüman
                    modüle KARAKTER olarak geçer. `'A'`, `(char)65`, `char c`
                    ve `p.letter` ayni sekilde davranir. */
@@ -1646,7 +1933,7 @@ static double call_native_member(GclSpan call_span, const char *module_name,
                     }
                     if (v && v->is_string) {
                         argv[ac++] = v->str ? v->str : "";
-                    } else if (v && v->decl_type && (strcmp(v->decl_type, "uint64") == 0 || strcmp(v->decl_type, "uint128") == 0) && v->str) {
+                    } else if (v && v->decl_type && (strcmp(v->decl_type, "uint64") == 0 || is_wide_type(v->decl_type) || is_quad_type(v->decl_type)) && v->str) {
                         argv[ac++] = v->str;
                     } else {
                         /* Not: `char` degiskeni buraya HIC gelmez — dongu
@@ -1739,7 +2026,9 @@ static double call_native_member(GclSpan call_span, const char *module_name,
                             for (int k = 0; k < nm->entry_count; k++) {
                                 if (strcmp(nm->entries[k].name, a->member_name) == 0) {
                                     int idx = ac;
-                                    double nv = nm->entries[k].fn(0, NULL);
+                                    double nv = native_invoke(span_of_expr(a), nm->name,
+                                                              nm->entries[k].name,
+                                                              nm->entries[k].fn, 0, NULL);
                                     snprintf(numbuf[idx], sizeof(numbuf[idx]), "%.17g", nv);
                                     argv[ac++] = numbuf[idx];
                                     native_resolved = 1;
@@ -1771,7 +2060,10 @@ static double call_native_member(GclSpan call_span, const char *module_name,
                        `printf("{}", pick())`  (char)  → 90 yaziyordu. */
                     int idx = ac;
                     double cv = eval_expr(a, r);
-                    if (r->return_str) {
+                    if (r->return_exact_kind) {
+                        snprintf(numbuf[idx], sizeof(numbuf[idx]), "%s", r->return_exact);
+                        argv[ac++] = numbuf[idx];
+                    } else if (r->return_str) {
                         argv[ac++] = r->return_str;   /* Runner'a ait; kopyalanmaz */
                     } else {
                         FuncDef *cfd = a->name ? find_func(r->env, a->name) : NULL;
@@ -1797,7 +2089,8 @@ static double call_native_member(GclSpan call_span, const char *module_name,
                half-converted arguments and cause a side effect
                (e.g. `printf("{}", undefined + 1)` used to print "1"). */
             if (g_unwinding) return 0.0;
-            return mod->entries[i].fn(ac, argv);
+            return native_invoke(call_span, mod->name, mod->entries[i].name,
+                                 mod->entries[i].fn, ac, argv);
         }
     }
     runtime_errorcf(GCL_E_SEM_UNKNOWN_MEMBER, call_span,
@@ -1822,7 +2115,7 @@ static double call_native_member(GclSpan call_span, const char *module_name,
                 } else if (a->kind == AST_EXPR_VAR) {
                     Var *v = env_find(r->env, a->name);
                     if (v && v->is_string) argv[j] = v->str ? v->str : "";
-                    else if (v && v->decl_type && (strcmp(v->decl_type, "uint64") == 0 || strcmp(v->decl_type, "uint128") == 0) && v->str) {
+                    else if (v && v->decl_type && (strcmp(v->decl_type, "uint64") == 0 || is_wide_type(v->decl_type) || is_quad_type(v->decl_type)) && v->str) {
                         argv[j] = v->str;
                     }
                     else if (v && v->decl_type && strcmp(v->decl_type, "char") == 0 &&
@@ -1853,7 +2146,9 @@ static double call_native_member(GclSpan call_span, const char *module_name,
                         if (nm && a->member_name) {
                             for (int k = 0; k < nm->entry_count; k++) {
                                 if (strcmp(nm->entries[k].name, a->member_name) == 0) {
-                                    double nv = nm->entries[k].fn(0, NULL);
+                                    double nv = native_invoke(span_of_expr(a), nm->name,
+                                                              nm->entries[k].name,
+                                                              nm->entries[k].fn, 0, NULL);
                                     snprintf(numbuf[j], sizeof(numbuf[j]), "%.17g", nv);
                                     argv[j] = numbuf[j];
                                     native_resolved = 1;
@@ -1935,7 +2230,8 @@ static double call_native_member(GclSpan call_span, const char *module_name,
                     argv[j] = numbuf[j];
                 }
             }
-            return mod->entries[i].fn(ac, argv);
+            return native_invoke(call_span, mod->name, mod->entries[i].name,
+                                 mod->entries[i].fn, ac, argv);
         }
     }
     runtime_errorcf(GCL_RT_CODE_UNKNOWN_MEMBER, "unknown member '%s.%s'", module_name, member);
@@ -1944,11 +2240,22 @@ static double call_native_member(GclSpan call_span, const char *module_name,
 
 /* Load a module: #native <Name> — in the order exe/Library, base_dir/Library, cwd/Library, PATH */
 static NativeModule *native_load(GclEnv *env, const char *name) {
+    /* Module names are identifiers, never filesystem paths. */
+    if (!name || !name[0]) return NULL;
+    for (size_t i = 0; name[i]; i++) {
+        unsigned char ch = (unsigned char)name[i];
+        if (!(ch == '_' || (ch >= 'A' && ch <= 'Z') || (ch >= 'a' && ch <= 'z') ||
+              (i > 0 && ch >= '0' && ch <= '9'))) return NULL;
+    }
     if (native_find(env, name)) return native_find(env, name);
     char path[4096];
     const char *dll_ext = "dll";
 #ifdef _WIN32
     dll_ext = "dll";
+#elif defined(__EMSCRIPTEN__)
+    dll_ext = "wasm";
+#elif defined(__APPLE__)
+    dll_ext = "dylib";
 #else
     dll_ext = "so";
 #endif
@@ -1963,6 +2270,20 @@ static NativeModule *native_load(GclEnv *env, const char *name) {
     char *bs = strrchr(exe_dir, '\\');
     if (bs) *bs = '\0';
     else { char *sl = strrchr(exe_dir, '/'); if (sl) *sl = '\0'; }
+#elif defined(__EMSCRIPTEN__)
+    snprintf(exe_dir, sizeof(exe_dir), ".");
+#elif defined(__APPLE__)
+    {
+        char executable[4096];
+        uint32_t executable_size = (uint32_t)sizeof(executable);
+        if (_NSGetExecutablePath(executable, &executable_size) == 0) {
+            char resolved[4096];
+            const char *path = realpath(executable, resolved) ? resolved : executable;
+            snprintf(exe_dir, sizeof(exe_dir), "%s", path);
+            char *sl = strrchr(exe_dir, '/');
+            if (sl) *sl = '\0';
+        }
+    }
 #else
     {
         ssize_t n = readlink("/proc/self/exe", exe_dir, sizeof(exe_dir) - 1);
@@ -1971,24 +2292,6 @@ static NativeModule *native_load(GclEnv *env, const char *name) {
 #endif
 
     int found = 0;
-    /* Linux: Embed.so/gcl.so etc. carry a DT_NEEDED dependency on libpython3.14.so.1.0.
-       Changing LD_LIBRARY_PATH via setenv is ineffective once the dynamic linker has
-       started. So load libpython manually via dlopen first — this way the dependency is
-       already resolved in memory when Embed.so opens. */
-#ifdef __linux__
-    {
-        char py_lib[4096];
-        snprintf(py_lib, sizeof(py_lib), "%s/Library/Embeded/Python_Runtime/libpython3.14.so.1.0", exe_dir);
-        if (access(py_lib, 0) == 0) {
-            void *h = dlopen(py_lib, RTLD_NOW | RTLD_GLOBAL);
-            if (!h) {
-                /* alternative: libpython3.so */
-                snprintf(py_lib, sizeof(py_lib), "%s/Library/Embeded/Python_Runtime/libpython3.so", exe_dir);
-                if (access(py_lib, 0) == 0) dlopen(py_lib, RTLD_NOW | RTLD_GLOBAL);
-            }
-        }
-    }
-#endif
     /* The four places a module is looked for, in order: beside the executable,
        the project directory, the working directory, and PATH. Each Library
        lookup matches WITHOUT regard to case (see find_module_in_dir), so a
@@ -2333,8 +2636,7 @@ static void env_set_members_copy(GclEnv *env, const char *name, Var *src) {
         v = (Var *)calloc(1, sizeof(Var));
         if (!v) return;
         v->name = strdup(name);
-        v->next = env->vars;
-        env->vars = v;
+        env_link_var(env, v);
     }
     v->is_string = 0;
     if (v->str) { free(v->str); v->str = NULL; }
@@ -2356,8 +2658,7 @@ static void env_set_array_copy(GclEnv *env, const char *name, Var *src) {
         v = (Var *)calloc(1, sizeof(Var));
         if (!v) return;
         v->name = strdup(name);
-        v->next = env->vars;
-        env->vars = v;
+        env_link_var(env, v);
     }
     v->is_string = 0;
     if (v->str) { free(v->str); v->str = NULL; }
@@ -2375,6 +2676,7 @@ static void env_set_array_copy(GclEnv *env, const char *name, Var *src) {
     }
     v->arr_count = src->arr_count;
     v->array_size = src->array_size;
+    v->array_inner = src->array_inner;
     if (src->arr_vals && src->arr_count > 0) {
         v->arr_vals = (double *)calloc((size_t)src->arr_count, sizeof(double));
         if (v->arr_vals) memcpy(v->arr_vals, src->arr_vals, (size_t)src->arr_count * sizeof(double));
@@ -2412,6 +2714,7 @@ typedef struct {
     double num;        /* ezilmeden ONCEKI sayisal deger */
     int    is_string;  /* ezilmeden ONCEKI tur */
     char  *str;        /* strdup kopyasi — use-after-free onlemi */
+    char  *decl_type;
 } SavedParam;
 
 static double call_user_func(Runner *r, FuncDef *fd, GclExpr **args,
@@ -2482,12 +2785,43 @@ static double call_user_func(Runner *r, FuncDef *fd, GclExpr **args,
             saved[saved_count].num = existing->num;   /* degerin KENDISI */
             saved[saved_count].is_string = existing->is_string;
             saved[saved_count].str = existing->str ? strdup(existing->str) : NULL;
+            saved[saved_count].decl_type = existing->decl_type ? strdup(existing->decl_type) : NULL;
             saved_count++;
         }
         /* String argümanlar env_set_num ile bağlanırsa AST_EXPR_STRING 0.0
            döndürür ve string değer kaybolur. String ise env_set_str kullan. */
         GclExpr *arg = args[i];
-        if (arg && arg->kind == AST_EXPR_STRING) {
+        int exact_bound = 0;
+#if defined(__SIZEOF_INT128__)
+        GclWide wide_arg;
+        int bind_wide = fd->params[i].type && is_wide_type(fd->params[i].type) &&
+                        wide_eval(arg, r, &wide_arg);
+        if (bind_wide) {
+            env_set_num(r->env, pname, 0);
+            Var *pv = env_find(r->env, pname);
+            if (pv) {
+                free(pv->decl_type); pv->decl_type = strdup(fd->params[i].type);
+                wide_store(pv, wide_arg, fd->params[i].type);
+            }
+            exact_bound = 1;
+        }
+#endif
+#if defined(__SIZEOF_FLOAT128__)
+        GclQuadValue quad_arg;
+        if (!exact_bound && fd->params[i].type && is_quad_type(fd->params[i].type) &&
+            quad_eval(arg, r, &quad_arg)) {
+            env_set_num(r->env, pname, 0);
+            Var *pv = env_find(r->env, pname);
+            if (pv) {
+                free(pv->decl_type); pv->decl_type = strdup(fd->params[i].type);
+                quad_store(pv, quad_arg.value);
+            }
+            exact_bound = 1;
+        }
+#endif
+        if (exact_bound) {
+            /* Already bound without converting through double. */
+        } else if (arg && arg->kind == AST_EXPR_STRING) {
             env_set_str(r->env, pname, arg->str ? arg->str : "");
         } else if (arg && arg->kind == AST_EXPR_VAR) {
             Var *av = env_find(r->env, arg->name);
@@ -2548,9 +2882,13 @@ static double call_user_func(Runner *r, FuncDef *fd, GclExpr **args,
     sub.return_struct = NULL;
     sub.return_init_list = NULL;
     sub.return_str = NULL;
+    sub.return_exact_kind = 0;
+    sub.return_type = fd->return_type;
     if (fd->body && fd->body->kind == STMT_BLOCK) exec_block(fd->body, &sub);
     else if (fd->body) exec_stmt(fd->body, &sub);
     double ret = sub.return_value;
+    r->return_exact_kind = sub.return_exact_kind;
+    if (sub.return_exact_kind) memcpy(r->return_exact, sub.return_exact, sizeof(r->return_exact));
     if (sub.return_struct) {
         if (r->return_struct) free_struct_members(r->return_struct);
         r->return_struct = clone_struct_members(sub.return_struct);
@@ -2579,8 +2917,13 @@ static double call_user_func(Runner *r, FuncDef *fd, GclExpr **args,
         v->is_string = saved[slot].is_string;
         if (v->str) free(v->str);
         v->str = saved[slot].str ? strdup(saved[slot].str) : NULL;
+        free(v->decl_type);
+        v->decl_type = saved[slot].decl_type ? strdup(saved[slot].decl_type) : NULL;
     }
-    for (int i = 0; i < saved_count; i++) free(saved[i].str);
+    for (int i = 0; i < saved_count; i++) {
+        free(saved[i].str);
+        free(saved[i].decl_type);
+    }
     free(saved);
     free(saved_slot);
     /* Fonksiyon içinde oluşturulan LOCAL (global olmayan) değişkenleri temizle.
@@ -2595,6 +2938,7 @@ static double call_user_func(Runner *r, FuncDef *fd, GclExpr **args,
             }
             if (!in_orig && !v->is_global) {
                 *pp = v->next;
+                env_vars_changed(r->env);
                 if (v->name) free(v->name);
                 if (v->str) free(v->str);
                 if (v->decl_type) free(v->decl_type);
@@ -2655,6 +2999,42 @@ static double eval_expr(GclExpr *e, Runner *r) {
            yazılır; böylece struct alanı ve dizi elemanı için de çalışır. */
         case AST_EXPR_POSTINC:
         case AST_EXPR_PREINC: {
+#if defined(__SIZEOF_INT128__) || defined(__SIZEOF_FLOAT128__)
+            if (e->left && e->left->kind == AST_EXPR_ARRAY && e->left->left &&
+                e->left->left->kind == AST_EXPR_VAR) {
+                Var *dst = env_find(r->env, e->left->left->name);
+                if (dst && !dst->is_const && (is_wide_type(dst->decl_type) || is_quad_type(dst->decl_type))) {
+                    double old = eval_expr(e->left, r);
+                    GclExpr one = {0}, sum = {0}, assign = {0};
+                    one.kind = AST_EXPR_FLOAT; one.num = 1; one.str = (char *)"1";
+                    sum.kind = AST_EXPR_BINOP; sum.op = e->op; sum.left = e->left; sum.right = &one;
+                    assign.kind = AST_EXPR_ASSIGN; assign.left = e->left; assign.right = &sum;
+                    double updated = eval_expr(&assign, r);
+                    return e->kind == AST_EXPR_POSTINC ? old : updated;
+                }
+            }
+#endif
+            if (e->left && e->left->kind == AST_EXPR_VAR) {
+                Var *dst = env_find(r->env, e->left->name);
+#if defined(__SIZEOF_INT128__)
+                GclWide w;
+                if (dst && !dst->is_const && is_wide_type(dst->decl_type) && wide_eval(e->left, r, &w)) {
+                    double old = dst->num;
+                    w.bits = e->op == OP_ADD ? w.bits + 1 : w.bits - 1;
+                    wide_store(dst, w, dst->decl_type);
+                    return e->kind == AST_EXPR_POSTINC ? old : dst->num;
+                }
+#endif
+#if defined(__SIZEOF_FLOAT128__)
+                GclQuadValue q;
+                if (dst && !dst->is_const && is_quad_type(dst->decl_type) && quad_eval(e->left, r, &q)) {
+                    double old = dst->num;
+                    q.value += e->op == OP_ADD ? 1 : -1;
+                    quad_store(dst, q.value);
+                    return e->kind == AST_EXPR_POSTINC ? old : dst->num;
+                }
+#endif
+            }
             double old_value = eval_expr(e->left, r);
             double new_value = (e->op == OP_ADD) ? old_value + 1.0 : old_value - 1.0;
             GclExpr literal;
@@ -2678,6 +3058,21 @@ static double eval_expr(GclExpr *e, Runner *r) {
             return truncate_to_declared_type(v, e->str);
         }
         case AST_EXPR_BINOP: {
+#if defined(__SIZEOF_FLOAT128__)
+            if (r->env->has_quad) {
+                GclQuadValue q;
+                if (quad_eval(e, r, &q) && q.quad) return (double)q.value;
+            }
+#endif
+#if defined(__SIZEOF_INT128__)
+            GclWide exact;
+            int large_literal =
+                (e->left && e->left->kind == AST_EXPR_FLOAT && e->left->num >= 18446744073709551616.0) ||
+                (e->right && e->right->kind == AST_EXPR_FLOAT && e->right->num >= 18446744073709551616.0);
+            if ((r->env->has_wide || large_literal) && wide_eval(e, r, &exact) && exact.wide) {
+                return wide_negative(exact) ? -(double)((GclWideBits)0 - exact.bits) : (double)exact.bits;
+            }
+#endif
             double l = eval_expr(e->left, r);
             double rr = eval_expr(e->right, r);
             switch (e->op) {
@@ -2735,7 +3130,96 @@ static double eval_expr(GclExpr *e, Runner *r) {
             return v;
         }
         case AST_EXPR_ASSIGN: {
+#if defined(__SIZEOF_FLOAT128__)
+            if (e->left && e->left->kind == AST_EXPR_VAR) {
+                Var *dst = env_find(r->env, e->left->name);
+                GclQuadValue q;
+                if (dst && !dst->is_const && is_quad_type(dst->decl_type) && quad_eval(e->right, r, &q)) {
+                    quad_store(dst, q.value);
+                    return dst->num;
+                }
+            }
+            if (e->left && e->left->kind == AST_EXPR_ARRAY && e->left->left &&
+                e->left->left->kind == AST_EXPR_VAR) {
+                Var *dst = env_find(r->env, e->left->left->name);
+                GclQuadValue q;
+                if (dst && !dst->is_const && is_quad_type(dst->decl_type) && dst->arr_strs &&
+                    quad_eval(e->right, r, &q)) {
+                    double index = eval_expr(e->left->right, r);
+                    char text[64];
+                    if (index >= 0 && index < dst->arr_count && floor(index) == index && quad_format(q.value, text)) {
+                        char *copy = strdup(text);
+                        if (copy) { free(dst->arr_strs[(int)index]); dst->arr_strs[(int)index] = copy; }
+                        return (double)q.value;
+                    }
+                }
+            }
+#endif
+#if defined(__SIZEOF_INT128__)
+            if (e->left && e->left->kind == AST_EXPR_VAR) {
+                Var *dst = env_find(r->env, e->left->name);
+                GclWide exact;
+                if (dst && !dst->is_const && is_wide_type(dst->decl_type) &&
+                    wide_eval(e->right, r, &exact)) {
+                    wide_store(dst, exact, dst->decl_type);
+                    return dst->num;
+                }
+            }
+            if (e->left && e->left->kind == AST_EXPR_ARRAY && e->left->left &&
+                e->left->left->kind == AST_EXPR_VAR) {
+                Var *dst = env_find(r->env, e->left->left->name);
+                GclWide exact;
+                if (dst && !dst->is_const && is_wide_type(dst->decl_type) && dst->arr_strs &&
+                    wide_eval(e->right, r, &exact)) {
+                    double index = eval_expr(e->left->right, r);
+                    if (index >= 0 && index < dst->arr_count && floor(index) == index) {
+                        char text[64];
+                        exact.uns = !strcmp(dst->decl_type, "uint128");
+                        wide_format(exact, text);
+                        char *copy = strdup(text);
+                        if (copy) { free(dst->arr_strs[(int)index]); dst->arr_strs[(int)index] = copy; }
+                        return dst->num;
+                    }
+                }
+            }
+#endif
+            r->return_exact_kind = 0;
             double v = eval_expr(e->right, r);
+#if defined(__SIZEOF_FLOAT128__) || defined(__SIZEOF_INT128__)
+            if (e->right->kind == AST_EXPR_CALL && r->return_exact_kind && e->left &&
+                e->left->kind == AST_EXPR_ARRAY && e->left->left && e->left->left->kind == AST_EXPR_VAR) {
+                Var *dst = env_find(r->env, e->left->left->name);
+                double index = eval_expr(e->left->right, r);
+                if (dst && !dst->is_const && dst->arr_strs && index >= 0 &&
+                    index < dst->arr_count && floor(index) == index &&
+                    ((r->return_exact_kind == 3 && is_quad_type(dst->decl_type)) ||
+                     (r->return_exact_kind != 3 && is_wide_type(dst->decl_type)))) {
+                    char *copy = strdup(r->return_exact);
+                    if (copy) { free(dst->arr_strs[(int)index]); dst->arr_strs[(int)index] = copy; }
+                    return v;
+                }
+            }
+#endif
+#if defined(__SIZEOF_FLOAT128__)
+            if (e->right->kind == AST_EXPR_CALL && r->return_exact_kind == 3 &&
+                e->left && e->left->kind == AST_EXPR_VAR) {
+                Var *dst = env_find(r->env, e->left->name);
+                GclQuad q;
+                if (dst && !dst->is_const && is_quad_type(dst->decl_type) && quad_parse(r->return_exact, &q)) {
+                    quad_store(dst, q); return dst->num;
+                }
+            }
+#endif
+#if defined(__SIZEOF_INT128__)
+            if (e->right->kind == AST_EXPR_CALL && (r->return_exact_kind == 1 || r->return_exact_kind == 2) &&
+                e->left && e->left->kind == AST_EXPR_VAR) {
+                Var *dst = env_find(r->env, e->left->name);
+                GclWide w;
+                if (dst && !dst->is_const && is_wide_type(dst->decl_type) && wide_parse(r->return_exact, &w)) {
+                    wide_store(dst, w, dst->decl_type); return dst->num;
+                }
+            }
+#endif
             if (e->left && e->left->kind == AST_EXPR_VAR) {
                 Var *tv = env_find(r->env, e->left->name);
                 if (tv && tv->is_const) {
@@ -2917,40 +3401,39 @@ static double eval_expr(GclExpr *e, Runner *r) {
                         arg->left && arg->left->kind == AST_EXPR_VAR &&
                         strcmp(arg->left->name, "argv") == 0)
                         return (double)sizeof(char *);
-                    /* sizeof(dizi_adı) — dizi eleman sayısı (simple_doc.md: sizeof()/sizeof()) */
+                    /* Arrays report byte sizes, including fixed-size char arrays.
+                       A row of char a[N][M] occupies M bytes. */
                     if (arg->kind == AST_EXPR_VAR) {
                         Var *v = env_find(r->env, arg->name);
-                        if (v && !v->is_string) {
-                            if (v->array_size >= 1) return (double)v->array_size;
-                            if (v->arr_count > 0) return (double)v->arr_count;
+                        if (v) {
+                            int width = decl_type_size(v->decl_type);
+                            if (v->is_pointer) return (double)sizeof(char *);
+                            if (v->array_size > 0 && width > 0)
+                                return (double)v->array_size * width *
+                                       (v->array_inner > 0 ? v->array_inner : 1);
+                            if (v->array_size == -1 && v->is_string && v->str)
+                                return (double)(strlen(v->str) + 1);
+                            if (width > 0) return width;
+                            /* Struct arrays retain their element-count convention
+                               until a complete struct layout is available. */
+                            if (v->arr_members && v->arr_count > 0) return v->arr_count;
+                            if (v->is_string && v->str) return (double)(strlen(v->str) + 1);
+                        } else {
+                            int width = decl_type_size(arg->name);
+                            if (width > 0) return width;
                         }
                     }
-                    /* sizeof(dizi_adı[0]) — tek eleman */
-                    if (arg->kind == AST_EXPR_ARRAY &&
-                        arg->left && arg->left->kind == AST_EXPR_VAR) {
+                    if (arg->kind == AST_EXPR_ARRAY && arg->left &&
+                        arg->left->kind == AST_EXPR_VAR) {
                         Var *v = env_find(r->env, arg->left->name);
-                        if (v && !v->is_string && (v->array_size >= 1 || v->arr_count > 0))
-                            return 1.0;
+                        if (v) {
+                            int width = decl_type_size(v->decl_type);
+                            if (width > 0) return (double)width *
+                                (v->array_inner > 0 ? v->array_inner : 1);
+                            if (v->arr_members) return 1;
+                        }
                     }
                     if (arg->kind == AST_EXPR_STRING) return (double)(strlen(arg->str ? arg->str : "") + 1);
-                    if (arg->kind == AST_EXPR_VAR) {
-                        Var *v = env_find(r->env, arg->name);
-                        if (v && v->is_string && v->str) return (double)(strlen(v->str) + 1);
-                        if (!v) {
-                            /* sizeof(tip_adı) — bilinen tip boyutları */
-                            const char *tn = arg->name;
-                            /* ONE table, defined beside
-                               truncate_to_declared_type, so `sizeof(T)` cannot
-                               disagree with what a `T` declaration actually
-                               stores (TURN 43). This list used to live here and
-                               had drifted in two places: the three "128-bit"
-                               names claimed 16 bytes while the interpreter
-                               stores 8, and `float16` was missing altogether so
-                               it fell through to the 8-byte double default. */
-                            int sz = decl_type_size(tn);
-                            if (sz > 0) return (double)sz;
-                        }
-                    }
                     return 8.0; /* double varsayımı */
                 }
                 /* kullanıcı fonksiyonu */
@@ -3206,7 +3689,9 @@ static double native_call_named(GclEnv *env, const char *module, const char *mem
     if (!mod) mod = native_load(env, module);
     if (!mod || !member) return dflt;
     for (int i = 0; i < mod->entry_count; i++)
-        if (strcmp(mod->entries[i].name, member) == 0) return mod->entries[i].fn(0, NULL);
+        if (strcmp(mod->entries[i].name, member) == 0)
+            return native_invoke(span_none(), mod->name, mod->entries[i].name,
+                                 mod->entries[i].fn, 0, NULL);
     return dflt;
 }
 
@@ -3343,7 +3828,8 @@ static double native_call_one(GclEnv *env, const char *module, const char *membe
     argv[0] = arg ? arg : "";
     for (int i = 0; i < mod->entry_count; i++)
         if (strcmp(mod->entries[i].name, member) == 0)
-            return mod->entries[i].fn(arg ? 1 : 0, argv);
+            return native_invoke(span_none(), mod->name, mod->entries[i].name,
+                                 mod->entries[i].fn, arg ? 1 : 0, argv);
     return 0.0;
 }
 
@@ -3679,11 +4165,25 @@ static void error_escalate(void) {
 
 static int exec_stmt(GclStmt *s, Runner *r) {
     if (!s) return 0;
+    g_current_stmt_span = span_of_stmt(s);
     switch (s->kind) {
         case STMT_EXPR:
             eval_expr(s->u.expr, r);
             return 0;
         case STMT_VAR_DECL: {
+#if !defined(__SIZEOF_INT128__)
+            if (s->u.var_decl.type_name && (!strcmp(s->u.var_decl.type_name, "int128") ||
+                !strcmp(s->u.var_decl.type_name, "uint128"))) {
+                runtime_errorf(span_of_stmt(s), "128-bit integers are unsupported by this compiler");
+                return -1;
+            }
+#endif
+#if !defined(__SIZEOF_FLOAT128__)
+            if (s->u.var_decl.type_name && !strcmp(s->u.var_decl.type_name, "float128")) {
+                runtime_errorf(span_of_stmt(s), "float128 is unsupported by this compiler");
+                return -1;
+            }
+#endif
             const char *type = s->u.var_decl.type_name;
             const char *name = s->u.var_decl.name;
             /* Typeless bildirim: "global g2, g_count;" veya "local local_x;".
@@ -3726,8 +4226,7 @@ static int exec_stmt(GclStmt *s, Runner *r) {
                 Var *decl = (Var *)calloc(1, sizeof(Var));
                 if (decl) {
                     decl->name = strdup(name);
-                    decl->next = r->env->vars;
-                    r->env->vars = decl;
+                    env_link_var(r->env, decl);
                     if (type && type[0]) decl->decl_type = strdup(type);
                 }
             }
@@ -3999,6 +4498,7 @@ static int exec_stmt(GclStmt *s, Runner *r) {
                     if (vv->decl_type) free(vv->decl_type);
                     vv->decl_type = strdup(type);
                     vv->array_size = s->u.var_decl.array_size;
+                    vv->array_inner = s->u.var_decl.array_inner;
                     vv->is_pointer = s->u.var_decl.is_pointer;
                     vv->is_const = s->u.var_decl.is_const;
                     vv->is_global = s->u.var_decl.is_global;
@@ -4108,6 +4608,7 @@ static int exec_stmt(GclStmt *s, Runner *r) {
                     if (vv->decl_type) free(vv->decl_type);
                     vv->decl_type = strdup(type);
                     vv->array_size = s->u.var_decl.array_size;
+                    vv->array_inner = s->u.var_decl.array_inner;
                     vv->is_pointer = s->u.var_decl.is_pointer;
                     vv->is_const = s->u.var_decl.is_const;
                     vv->is_global = s->u.var_decl.is_global;
@@ -4189,7 +4690,7 @@ static int exec_stmt(GclStmt *s, Runner *r) {
                                         vv->arr_strs = (char **)calloc((size_t)cnt + 1, sizeof(char *));
                                         for (int ai = 0; ai < cnt; ai++) vv->arr_strs[ai] = strdup(init->args[ai]->str ? init->args[ai]->str : "");
                                         vv->arr_strs[cnt] = NULL;
-                                        } else if ((eff_type && (strcmp(eff_type, "uint64") == 0 || strcmp(eff_type, "uint128") == 0)) && all_num_with_lex) {
+                                        } else if ((eff_type && strcmp(eff_type, "uint64") == 0) && all_num_with_lex) {
                                             /* preserve original numeric lexemes for unsigned 64/128 arrays */
                                             vv->arr_strs = (char **)calloc((size_t)cnt + 1, sizeof(char *));
                                             for (int ai = 0; ai < cnt; ai++) vv->arr_strs[ai] = strdup(init->args[ai]->str ? init->args[ai]->str : "0");
@@ -4232,6 +4733,95 @@ static int exec_stmt(GclStmt *s, Runner *r) {
                     if (!vv->is_string && vv->decl_type)
                         vv->num = truncate_to_declared_type(vv->num, vv->decl_type);
                 }
+                /* A fixed-size numeric array has storage even without an
+                   initializer, and initializer lists may leave trailing
+                   elements that C semantics zero-initialize. Previously
+                   `float values[N]; values[0] = x;` silently did nothing:
+                   arr_vals was NULL and arr_count stayed zero. */
+                if (vv && s->u.var_decl.array_size > 0 &&
+                    !s->u.var_decl.is_pointer && !vv->is_string && !vv->arr_strs) {
+                    int declared_count = s->u.var_decl.array_size;
+                    if (!vv->arr_vals || vv->arr_count < declared_count) {
+                        double *grown = (double *)calloc((size_t)declared_count,
+                                                         sizeof(*grown));
+                        if (!grown) {
+                            runtime_errorf(span_of_stmt(s),
+                                "out of memory allocating %d array elements [GCL3001]",
+                                declared_count);
+                        } else {
+                            if (vv->arr_vals) {
+                                int copy_count = vv->arr_count < declared_count ?
+                                                 vv->arr_count : declared_count;
+                                memcpy(grown, vv->arr_vals,
+                                       (size_t)copy_count * sizeof(*grown));
+                                free(vv->arr_vals);
+                            }
+                            vv->arr_vals = grown;
+                            vv->arr_count = declared_count;
+                        }
+                    }
+                }
+#if defined(__SIZEOF_FLOAT128__)
+                if (vv && is_quad_type(type)) {
+                    r->env->has_quad = 1;
+                    if (!quad_init()) {
+                        runtime_errorf(span_of_stmt(s), "float128 requires libquadmath");
+                    } else {
+                        GclExpr *init = s->u.var_decl.init;
+                        if (s->u.var_decl.array_size > 0 && vv->arr_count > 0) {
+                            char **texts = (char **)calloc((size_t)vv->arr_count + 1, sizeof(*texts));
+                            if (texts) {
+                                for (int i = 0; i < vv->arr_count; i++) {
+                                    GclQuadValue q = {0, 1};
+                                    if (init && init->kind == AST_EXPR_INIT_LIST && i < init->arg_count)
+                                        quad_eval(init->args[i], r, &q);
+                                    char text[64];
+                                    if (quad_format(q.value, text)) texts[i] = strdup(text);
+                                }
+                                if (vv->arr_strs) {
+                                    for (int i = 0; i < vv->arr_count; i++) free(vv->arr_strs[i]);
+                                    free(vv->arr_strs);
+                                }
+                                vv->arr_strs = texts;
+                            }
+                        } else if (s->u.var_decl.array_size == 0) {
+                            GclQuadValue q = {0, 1};
+                            if (init && init->kind == AST_EXPR_CALL && r->return_exact_kind == 3) {
+                                if (quad_parse(r->return_exact, &q.value)) quad_store(vv, q.value);
+                            } else if (!init || quad_eval(init, r, &q)) quad_store(vv, q.value);
+                        }
+                    }
+                }
+#endif
+#if defined(__SIZEOF_INT128__)
+                if (vv && is_wide_type(type)) {
+                    r->env->has_wide = 1;
+                    GclExpr *init = s->u.var_decl.init;
+                    if (s->u.var_decl.array_size > 0 && vv->arr_count > 0) {
+                        char **texts = (char **)calloc((size_t)vv->arr_count + 1, sizeof(*texts));
+                        if (texts) {
+                            for (int i = 0; i < vv->arr_count; i++) {
+                                GclWide w = {0, !strcmp(type, "uint128"), 1};
+                                if (init && init->kind == AST_EXPR_INIT_LIST && i < init->arg_count)
+                                    wide_eval(init->args[i], r, &w);
+                                w.uns = !strcmp(type, "uint128");
+                                char text[64]; wide_format(w, text);
+                                texts[i] = strdup(text);
+                            }
+                            if (vv->arr_strs) {
+                                for (int i = 0; i < vv->arr_count; i++) free(vv->arr_strs[i]);
+                                free(vv->arr_strs);
+                            }
+                            vv->arr_strs = texts;
+                        }
+                    } else if (s->u.var_decl.array_size == 0) {
+                        GclWide w = {0, 0, 1};
+                        if (init && init->kind == AST_EXPR_CALL && (r->return_exact_kind == 1 || r->return_exact_kind == 2)) {
+                            if (wide_parse(r->return_exact, &w)) wide_store(vv, w, type);
+                        } else if (!init || wide_eval(init, r, &w)) wide_store(vv, w, type);
+                    }
+                }
+#endif
             }
             return 0;
         }
@@ -4383,7 +4973,27 @@ static int exec_stmt(GclStmt *s, Runner *r) {
                     return 0;
                 }
             }
+            r->return_exact_kind = 0;
             r->return_value = s->u.ret.expr ? eval_expr(s->u.ret.expr, r) : 0.0;
+#if defined(__SIZEOF_FLOAT128__)
+            {
+                GclQuadValue q;
+                if ((r->env->has_quad || is_quad_type(r->return_type)) &&
+                    quad_eval(s->u.ret.expr, r, &q) && (q.quad || is_quad_type(r->return_type)) &&
+                    quad_format(q.value, r->return_exact))
+                    r->return_exact_kind = 3;
+            }
+#endif
+#if defined(__SIZEOF_INT128__)
+            if (!r->return_exact_kind) {
+                GclWide w;
+                if (wide_eval(s->u.ret.expr, r, &w) && (w.wide || is_wide_type(r->return_type))) {
+                    if (is_wide_type(r->return_type)) w.uns = !strcmp(r->return_type, "uint128");
+                    wide_format(w, r->return_exact);
+                    r->return_exact_kind = w.uns ? 2 : 1;
+                }
+            }
+#endif
             return 0;
         case STMT_BREAK:
             /* B31 — dongu/switch DISINDA `break`: blogu sessizce bitirmek
@@ -4449,6 +5059,9 @@ static int exec_stmt(GclStmt *s, Runner *r) {
             g_try_depth++;
             run_nested(s->u.try_.body, r);
             g_try_depth--;
+            /* Native memory faults are fatal to this run. Native state may
+               already be damaged, so never execute catch/finally afterward. */
+            if (g_native_faulted) { g_unwinding = 1; return -1; }
             int had_error = g_unwinding ? 1 : 0;
 
             if (had_error) {
@@ -4644,6 +5257,14 @@ static void env_cleanup(GclEnv *env) {
     for (int i = 0; i < env->extern_reg_count; i++) { free(env->extern_regs[i].dll_name); free(env->extern_regs[i].func_name); }
 }
 
+/* Native callbacks may outlive a run. Invalidate their borrowed host state
+   before freeing the environment. */
+static void cleanup_active_env(GclEnv *env) {
+    g_active_runner = NULL;
+    g_host_api.host = NULL;
+    env_cleanup(env);
+}
+
 int gcl_run_program(GclProgram *prog,
                     const char *base_dir,
                     const char **native_modules,
@@ -4655,6 +5276,14 @@ int gcl_run_program(GclProgram *prog,
                     int argc,
                     char **argv) {
     if (!prog) return -1;
+    /* The interpreter uses process-wide state. A second full run cannot
+       safely replace an active run; native callbacks use host_call_gcl. */
+    if (g_active_runner) {
+        fputs("Runtime error: nested GCL runs are not supported\n", stderr);
+        return 1;
+    }
+    gcl_diag_list_clear(rt_diags());
+    g_err_hint = NULL;
     gcl_runtime_errors = 0;   /* B17: her kosu kendi hata sayaciyla baslar */
     /* try/catch durumu da her kosuda sifirlanir: onceki kosudan kalan bir
        "bekleyen hata" yeni programi etkilememelidir. */
@@ -4666,6 +5295,15 @@ int gcl_run_program(GclProgram *prog,
     g_err_is_throw = 0;
     g_unwinding = 0;
     g_try_depth = 0;
+    g_current_stmt_span = span_none();
+    g_native_faulted = 0;
+#ifndef _WIN32
+    if (!native_handlers_install()) {
+        runtime_errorf(span_none(),
+                       "GCL could not install native fault handlers; refusing to run without native crash diagnostics");
+        return 1;
+    }
+#endif
     if (gcl_debug) fprintf(stderr, "gcl_run_program: start\n");
     GclEnv env = { 0 };
     Runner r = { 0 };
@@ -4740,7 +5378,10 @@ int gcl_run_program(GclProgram *prog,
             if (!g_err_valid && gcl_runtime_errors == 0)
                 runtime_errorf(span_of_stmt(s), "top-level statement %d (kind=%d) returned error",
                                i, (int)(s ? s->kind : (GclStmtKind)-1));
-            env_cleanup(&env);
+            cleanup_active_env(&env);
+#ifndef _WIN32
+            native_handlers_restore();
+#endif
             /* DIKKAT: bu satir eskiden `gcl_debug` kapisi OLMADAN basiliyordu.
                `-debug` verilmese bile kullanicinin stderr'ine bir IC iz dusuyordu
                (golden test ciktilarinda da goruluyordu: "gcl_run_program: returning
@@ -4748,6 +5389,13 @@ int gcl_run_program(GclProgram *prog,
                kapili oldugu icin bu satir da ayni kapiya baglandi. */
             if (gcl_debug) fprintf(stderr, "gcl_run_program: returning -1 due to top-level stmt\n");
             return -1;
+        }
+        if (g_native_faulted) {
+            cleanup_active_env(&env);
+#ifndef _WIN32
+            native_handlers_restore();
+#endif
+            return 1;
         }
         if (r.return_flag) break;
     }
@@ -4778,11 +5426,22 @@ int gcl_run_program(GclProgram *prog,
         else if (sub.return_value != 0) main_rc = (int)sub.return_value;
     }
 
+    if (g_native_faulted) {
+        cleanup_active_env(&env);
+#ifndef _WIN32
+        native_handlers_restore();
+#endif
+        return 1;
+    }
+
     /* Run program-level deferred actions now: after main(), while the globals
        they may reference are still alive. */
     defers_run_frame(&r, top_defer_mark);
 
-    env_cleanup(&env);
+    cleanup_active_env(&env);
+#ifndef _WIN32
+    native_handlers_restore();
+#endif
     /* B17 — yakalanmamis runtime hatasi varsa exit code ≠ 0. Eskiden her hata
        stderr'e yazilip program 0 ile cikiyordu; CI/IDE hatayi goremiyordu. */
     if (gcl_runtime_errors > 0) {

@@ -65,6 +65,26 @@ static int accepts_path(const char *path, uint32_t type) {
 }
 
 #ifndef _WIN32
+static int test_extract_root_symlink(void) {
+    char root[128], link[128], payload[160];
+    snprintf(root, sizeof(root), "src/tests/gcb_root_%ld", (long)getpid());
+    snprintf(link, sizeof(link), "src/tests/gcb_link_%ld", (long)getpid());
+    snprintf(payload, sizeof(payload), "%s/file", root);
+    if (mkdir(root, 0700) != 0) return 1;
+    if (symlink(root + strlen("src/tests/"), link) != 0) { rmdir(root); return 1; }
+    size_t size = 0;
+    unsigned char *data = make_bundle("file", GCB_ENTRY_FILE, &size);
+    GcbBundle *bundle = data ? gcb_open_memory(data, size) : NULL;
+    free(data);
+    int failed = !bundle || gcb_extract_all(bundle, link) == 0 || access(payload, F_OK) == 0;
+    if (failed) fprintf(stderr, "extraction must reject a symlink root\n");
+    gcb_close(bundle);
+    unlink(payload);
+    unlink(link);
+    rmdir(root);
+    return failed;
+}
+
 static int test_extract_symlink(void) {
     char root[128], outside[128], assets[160], link_path[192], outside_file[192];
     char link_target[128], safe_file[192];
@@ -261,6 +281,7 @@ int main(void) {
 
 #ifndef _WIN32
     if (test_extract_symlink() != 0) failed = 1;
+    if (test_extract_root_symlink() != 0) failed = 1;
 #endif
 
     return failed;

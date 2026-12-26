@@ -103,7 +103,7 @@ const void *gcb_read_path(const GcbBundle *b, const char *path, uint32_t *size);
    Directories are created recursively; symlink/reparse components below the
    destination are refused. On first run, the built exe extracts
    this next to itself — so Library/, scripts/, assets/ are written to disk
-   and the native modules + Embed.Run scripts are found. Success: 0, error: -1. */
+   and the native modules are found. Success: 0, error: -1. */
 int gcb_extract_all(const GcbBundle *b, const char *out_dir);
 
 /* ---------- Packing ---------- */

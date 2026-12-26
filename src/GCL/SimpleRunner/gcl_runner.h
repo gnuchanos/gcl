@@ -70,7 +70,7 @@ typedef struct {
     NOTE: #lib/.gclib support removed; no lib_modules parameter.
    extern_dlls: #extern <dll> ile bildirilen harici DLL'ler (izole pointer'lar).
    extern_regs: #register fonksiyon kayıtları (izole pointer'lar).
-   Başarı: 0, hata: -1 */
+   Programın çıkış kodu, yorumlayıcı hatasında 1 */
 int gcl_run_program(
     GclProgram *prog,
     const char *base_dir,

@@ -2,6 +2,22 @@
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
+#include <errno.h>
+#include <stdint.h>
+
+#ifdef _WIN32
+#ifndef WIN32_LEAN_AND_MEAN
+#define WIN32_LEAN_AND_MEAN
+#endif
+#include <windows.h>
+#include <io.h>
+#include <fcntl.h>
+#include <process.h>
+#else
+#include <fcntl.h>
+#include <sys/stat.h>
+#include <unistd.h>
+#endif
 
 /* ---------- UTF-8 yardımcıları ----------
    GCL IDE metni UTF-8 olarak saklar. Türkçe karakterler (ğ, ş, ı, ç, ö, ü) ve
@@ -176,65 +192,185 @@ void gcl_ide_buffer_free(GclIdeBuffer *b) {
 }
 
 int gcl_ide_buffer_load(GclIdeBuffer *b, const char *path) {
-    FILE *f = fopen(path, "rb");
+    FILE *f;
+    long file_size;
+    size_t read_size;
+    char *new_content;
+    char *new_path;
+    size_t normalized_size;
+    if (!b || !path || !path[0]) return -1;
+    f = fopen(path, "rb");
     if (!f) return -1;
     if (fseek(f, 0, SEEK_END) != 0) { fclose(f); return -1; }
-    long sz = ftell(f);
-    if (sz < 0) { fclose(f); return -1; }
-    rewind(f);
-    char *new_path = gcl_strdup(path);
-    if (!new_path) { fclose(f); return -1; }
-    /* +1: null terminator için gereken alan — heap overflow önlenir */
-    if (ensure_cap(b, (size_t)sz + 1) != 0) {
-        free(new_path);
+    file_size = ftell(f);
+    if (file_size < 0 || (uintmax_t)file_size >= (uintmax_t)SIZE_MAX) {
         fclose(f);
         return -1;
     }
-    size_t rd = fread(b->content, 1, (size_t)sz, f);
-    int read_failed = ferror(f) || rd != (size_t)sz;
-    fclose(f);
-    if (read_failed || memchr(b->content, '\0', rd) != NULL) {
+    if (fseek(f, 0, SEEK_SET) != 0) { fclose(f); return -1; }
+    new_path = gcl_strdup(path);
+    new_content = (char *)malloc((size_t)file_size + 1);
+    if (!new_path || !new_content) {
         free(new_path);
+        free(new_content);
+        fclose(f);
         return -1;
     }
-    b->content[rd] = '\0';
-    b->size = rd;
+    read_size = fread(new_content, 1, (size_t)file_size, f);
+    if (ferror(f) || read_size != (size_t)file_size ||
+        memchr(new_content, '\0', read_size) != NULL) {
+        free(new_path);
+        free(new_content);
+        fclose(f);
+        return -1;
+    }
+    if (fclose(f) != 0) {
+        free(new_path);
+        free(new_content);
+        return -1;
+    }
+    new_content[read_size] = '\0';
+
+    /* Normalize line endings in the staged copy. Until the read has succeeded,
+       the currently open document stays untouched. */
+    normalized_size = 0;
+    for (size_t i = 0; i < read_size; ++i) {
+        if (new_content[i] == '\r') {
+            new_content[normalized_size++] = '\n';
+            if (i + 1 < read_size && new_content[i + 1] == '\n') ++i;
+        } else {
+            new_content[normalized_size++] = new_content[i];
+        }
+    }
+    new_content[normalized_size] = '\0';
+
+    free(b->path);
+    free(b->content);
+    history_free(&b->undo);
+    history_free(&b->redo);
+    b->path = new_path;
+    b->content = new_content;
+    b->size = normalized_size;
+    b->cap = (size_t)file_size + 1;
     b->cursor = 0;
     b->sel_anchor = 0;
     b->scroll_y = 0;
     b->scroll_x = 0;
     b->dirty = 0;
-    b->undo_suspend = 0;   /* açık bir düzenleme grubu yeni dosyaya taşınmaz */
+    b->undo_suspend = 0;
     b->undo_armed = 0;
-    free(b->path);
-    b->path = new_path;
-    /* \r\n -> \n normalize */
-    char *out = b->content;
-    size_t o = 0;
-    for (size_t i = 0; i < b->size; i++) {
-        if (b->content[i] == '\r') {
-            if (i + 1 < b->size && b->content[i + 1] == '\n') {
-                out[o++] = '\n';
-                i++;
-            } else {
-                out[o++] = '\n';
-            }
-        } else {
-            out[o++] = b->content[i];
-        }
-    }
-    b->size = o;
-    if (b->size < b->cap) b->content[b->size] = '\0';
     return 0;
 }
 
+static FILE *buffer_open_temporary(const char *path, char *temporary,
+                                   size_t capacity) {
+    unsigned int attempt;
+#ifdef _WIN32
+    unsigned long process_id = GetCurrentProcessId();
+#else
+    long process_id = (long)getpid();
+#endif
+    for (attempt = 0; attempt < 100; ++attempt) {
+        int n = snprintf(temporary, capacity, "%s.tmp.%lu.%u", path,
+                         (unsigned long)process_id, attempt);
+        if (n < 0 || (size_t)n >= capacity) return NULL;
+#ifdef _WIN32
+        {
+            HANDLE handle = CreateFileA(temporary, GENERIC_WRITE, 0, NULL,
+                CREATE_NEW, FILE_ATTRIBUTE_NORMAL, NULL);
+            int fd;
+            FILE *file;
+            if (handle == INVALID_HANDLE_VALUE) {
+                DWORD error = GetLastError();
+                if (error == ERROR_FILE_EXISTS || error == ERROR_ALREADY_EXISTS)
+                    continue;
+                return NULL;
+            }
+            fd = _open_osfhandle((intptr_t)handle, _O_WRONLY | _O_BINARY);
+            if (fd < 0) {
+                CloseHandle(handle);
+                DeleteFileA(temporary);
+                return NULL;
+            }
+            file = _fdopen(fd, "wb");
+            if (!file) {
+                _close(fd);
+                DeleteFileA(temporary);
+                return NULL;
+            }
+            return file;
+        }
+#else
+        {
+            int fd = open(temporary, O_WRONLY | O_CREAT | O_EXCL
+#ifdef O_CLOEXEC
+                          | O_CLOEXEC
+#endif
+                          , 0600);
+            FILE *file;
+            if (fd < 0) {
+                if (errno == EEXIST) continue;
+                return NULL;
+            }
+            file = fdopen(fd, "wb");
+            if (!file) {
+                close(fd);
+                remove(temporary);
+                return NULL;
+            }
+            return file;
+        }
+#endif
+    }
+    return NULL;
+}
+
 int gcl_ide_buffer_save(GclIdeBuffer *b) {
-    if (!b->path) return -1;
-    FILE *f = fopen(b->path, "wb");
-    if (!f) return -1;
-    int failed = (b->size > 0 && fwrite(b->content, 1, b->size, f) != b->size);
-    if (fclose(f) != 0) failed = 1;
-    if (failed) return -1;
+    FILE *file;
+    char *temporary;
+    size_t path_length;
+    int ok;
+#ifndef _WIN32
+    struct stat original;
+#endif
+    if (!b || !b->path || !b->path[0] || (!b->content && b->size)) return -1;
+    path_length = strlen(b->path);
+    if (path_length > SIZE_MAX - 64) return -1;
+    temporary = (char *)malloc(path_length + 64);
+    if (!temporary) return -1;
+    file = buffer_open_temporary(b->path, temporary, path_length + 64);
+    if (!file) {
+        free(temporary);
+        return -1;
+    }
+#ifndef _WIN32
+    if (stat(b->path, &original) == 0 && S_ISREG(original.st_mode) &&
+        fchmod(fileno(file), original.st_mode & 0777) != 0) {
+        fclose(file);
+        remove(temporary);
+        free(temporary);
+        return -1;
+    }
+#endif
+    ok = (b->size == 0 || fwrite(b->content, 1, b->size, file) == b->size);
+    if (ok && fflush(file) != 0) ok = 0;
+#ifdef _WIN32
+    if (ok && _commit(_fileno(file)) != 0) ok = 0;
+#else
+    if (ok && fsync(fileno(file)) != 0) ok = 0;
+#endif
+    if (fclose(file) != 0) ok = 0;
+    if (ok) {
+#ifdef _WIN32
+        ok = MoveFileExA(temporary, b->path,
+                         MOVEFILE_REPLACE_EXISTING | MOVEFILE_WRITE_THROUGH) != 0;
+#else
+        ok = rename(temporary, b->path) == 0;
+#endif
+    }
+    if (!ok) remove(temporary);
+    free(temporary);
+    if (!ok) return -1;
     b->dirty = 0;
     return 0;
 }

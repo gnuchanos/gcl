@@ -1,0 +1,25 @@
+#native <Stdio>
+
+enum Color {
+    RED,
+    GREEN,
+    BLUE
+};
+
+typedef enum {
+    IDLE,
+    RUNNING,
+    STOPPED
+} State;
+
+int main() {
+    enum Color color = GREEN;
+    State state = RUNNING;
+    Stdio.printf("color: {} state: {}\n", color, state);
+
+    if (color == GREEN) {
+        Stdio.printf("green selected\n");
+    }
+
+    return 0;
+}

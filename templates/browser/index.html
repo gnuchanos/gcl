@@ -1,0 +1,49 @@
+<!doctype html>
+<html lang="en">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <title>GCL application</title>
+  <style>
+    body { margin: 2rem auto; max-width: 60rem; padding: 0 1rem;
+           background: #171923; color: #edf2f7; font: 16px/1.5 system-ui, sans-serif; }
+    pre { min-height: 12rem; overflow: auto; padding: 1rem;
+          border: 1px solid #4a5568; background: #1a202c; white-space: pre-wrap; }
+  </style>
+</head>
+<body>
+  <h1>GCL application</h1>
+  <canvas id="canvas" width="960" height="540"></canvas>
+  <pre id="gcl-output">Loading GCL runtime...</pre>
+  <script>
+    const bundleName = "@@GCL_BUNDLE_NAME@@";
+    const output = document.getElementById("gcl-output");
+    fetch(bundleName)
+      .then(response => {
+        if (!response.ok) throw new Error("Could not load " + bundleName);
+        return response.arrayBuffer();
+      })
+      .then(bundle => {
+        window.Module = {
+          canvas: document.getElementById("canvas"),
+          preRun: [function () {
+            Module.FS.chdir("/");
+            Module.FS.writeFile("/" + bundleName, new Uint8Array(bundle));
+          }],
+          print: text => { output.textContent += text + "
+"; },
+          printErr: text => { output.textContent += text + "
+"; }
+        };
+        const script = document.createElement("script");
+        script.src = "gcl.js";
+        script.onerror = () => { output.textContent += "Could not load gcl.js
+"; };
+        document.body.appendChild(script);
+      })
+      .catch(error => {
+        output.textContent = error.message;
+      });
+  </script>
+</body>
+</html>

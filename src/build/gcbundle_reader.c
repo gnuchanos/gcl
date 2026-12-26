@@ -562,12 +562,20 @@ int gcb_extract_all(const GcbBundle *b, const char *out_dir) {
 
 #ifndef _WIN32
     int root_flags = O_RDONLY | O_DIRECTORY;
+#ifdef O_NOFOLLOW
+    root_flags |= O_NOFOLLOW;
+#endif
 #ifdef O_CLOEXEC
     root_flags |= O_CLOEXEC;
 #endif
     int root_fd = open(out_dir, root_flags);
     if (root_fd < 0) {
         gcb_set_error("GCB: cannot open extract directory");
+        return -1;
+    }
+#else
+    if (ensure_windows_directory(out_dir) != 0) {
+        gcb_set_error("GCB: unsafe extract directory");
         return -1;
     }
 #endif

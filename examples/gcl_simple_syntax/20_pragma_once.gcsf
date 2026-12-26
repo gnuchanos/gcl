@@ -1,0 +1,9 @@
+#native <Stdio>
+
+#include <20_once_header.gcsf>
+#include <20_once_header.gcsf>
+
+int main() {
+    Stdio.printf("header value: {}\n", HEADER_VALUE);
+    return 0;
+}

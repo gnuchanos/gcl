@@ -161,7 +161,7 @@ static int add_members_for(LspSymbol *syms, int count, const char *type_name,
    değer oluşturma bağlamında "Type name" olarak kabul edilir. */
 static const char **gcl_primitive_types = gcl_builtin_types;
 
-/* #native modül üyeleri — Math., Stdio., Embed. erişimi */
+/* #native modül üyeleri — Math., Stdio. erişimi */
 /* Üye listeleri (gcl_native_math_members / _stdio_ / _embed_) ve
    gcl_native_modules artık gcl_lsp_internal.h'da paylaşılıyor — LSP
    tarayıcısı da #native <X> modüllerini tanısın diye (todo #2). */
@@ -351,7 +351,7 @@ static int editor_is_native_module(const char *name) {
     return gcl_is_native_module(name);
 }
 
-/* Add the members of a native module (Math./Stdio./Embed./Raylib./Raygui.)
+/* Add the members of a native module (Math./Stdio./Raylib./Raygui.)
    to the completion list. Returns 1 when 'module_name' is a native module. */
 static int editor_add_native_members(Editor *ed, int *cap, const char *module_name,
                                      const char *cur_word, const char *file) {
@@ -375,15 +375,7 @@ static int editor_add_native_members(Editor *ed, int *cap, const char *module_na
         }
         return 1;
     }
-    if (strcmp(module_name, "Embed") == 0) {
-        for (int mi = 0; gcl_native_embed_members[mi]; mi++) {
-            if (cur_word[0] && !editor_match_cur(gcl_native_embed_members[mi], cur_word)) continue;
-            lsp_list_add(&ed->completions, &ed->completion_count, cap,
-                         gcl_native_embed_members[mi], LSP_KIND_FUNC, LSP_VIS_PUBLIC,
-                         "Embed member", native_member_params(gcl_native_embed_members[mi]), file);
-        }
-        return 1;
-    }
+
     if (strcmp(module_name, "Raylib") == 0) {
         for (int ri = 0; gcl_Raylib_types[ri]; ri++) {
             const char *n = gcl_Raylib_types[ri];
@@ -558,116 +550,14 @@ static void editor_show_completion_legacy(Editor *ed, int manual) {
     LspSymbol *syms = NULL;
     int sym_count = 0;
     if (b->path) {
-        gcl_lsp_scan(b->path, text, b->size, ed->cwd, &syms, &sym_count);
+        const char *source_ext = strrchr(b->path, '.');
+        int gcl_like = !source_ext || strcmp(source_ext, ".gcsf") == 0;
+        if (gcl_like) {
+            gcl_lsp_scan(b->path, text, b->size, ed->cwd, &syms, &sym_count);
+        }
     }
 
     int cap = 0;
-
-    /* === Python (.py) tamamlama === */
-    {
-        const char *ext = b->path ? strrchr(b->path, '.') : NULL;
-        if (ext && strcmp(ext, ".py") == 0) {
-            if (last_dot) {
-                /* raylib.Vector2, raylib.InitWindow vb. */
-                char module_name[256];
-                size_t mod_len = (size_t)(last_dot - prefix);
-                if (mod_len >= sizeof(module_name)) mod_len = sizeof(module_name) - 1;
-                memcpy(module_name, prefix, mod_len);
-                module_name[mod_len] = '\0';
-                editor_trim_inplace(module_name);
-
-                if (strcmp(module_name, "raylib") == 0 || strcmp(module_name, "rl") == 0) {
-                    for (int pi = 0; gcl_python_raylib_names[pi]; pi++) {
-                        if (cur_word[0] && strncmp(gcl_python_raylib_names[pi], cur_word, strlen(cur_word)) != 0) continue;
-                        lsp_list_add(&ed->completions, &ed->completion_count, &cap,
-                                     gcl_python_raylib_names[pi], LSP_KIND_FUNC, LSP_VIS_PUBLIC,
-                                     "raylib function", NULL, b->path);
-                    }
-                    lsp_list_clear(&syms, &sym_count);
-                    free(text);
-                    ed->completion_visible = (ed->completion_count > 0);
-                    return;
-                }
-                if (strcmp(module_name, "math") == 0) {
-                    static const char *math_names[] = {
-                        "pi","e","sqrt","pow","floor","ceil","fabs","sin","cos","tan",
-                        "asin","acos","atan","log","log10","exp","fmod","degrees","radians", NULL
-                    };
-                    for (int pi = 0; math_names[pi]; pi++) {
-                        if (cur_word[0] && strncmp(math_names[pi], cur_word, strlen(cur_word)) != 0) continue;
-                        lsp_list_add(&ed->completions, &ed->completion_count, &cap,
-                                     math_names[pi], LSP_KIND_FUNC, LSP_VIS_PUBLIC,
-                                     "math member", NULL, b->path);
-                    }
-                    lsp_list_clear(&syms, &sym_count);
-                    free(text);
-                    ed->completion_visible = (ed->completion_count > 0);
-                    return;
-                }
-            }
-
-            /* import/from satırı → scripts altindaki .py + stdlib modülleri */
-            {
-                const char *p = prefix;
-                while (*p == ' ' || *p == '\t') p++;
-                if (strncmp(p, "import", 6) == 0 || strncmp(p, "from", 4) == 0) {
-                    static const char *stdlib_mods[] = {
-                        "raylib","raygui","gcl","math","random","sys","os","time",
-                        "json","datetime","collections","itertools","functools", NULL
-                    };
-                    for (int mi = 0; stdlib_mods[mi]; mi++) {
-                        if (cur_word[0] && strncmp(stdlib_mods[mi], cur_word, strlen(cur_word)) != 0) continue;
-                        lsp_list_add(&ed->completions, &ed->completion_count, &cap,
-                                     stdlib_mods[mi], LSP_KIND_TYPE, LSP_VIS_PUBLIC,
-                                     "python module", NULL, b->path);
-                    }
-                    char scripts_dir[2048];
-                    snprintf(scripts_dir, sizeof(scripts_dir), "%s/scripts", ed->cwd);
-                    DIR *d = opendir(scripts_dir);
-                    if (d) {
-                        struct dirent *ent;
-                        while ((ent = readdir(d)) != NULL) {
-                            const char *name = ent->d_name;
-                            if (name[0] == '.') continue;
-                            const char *e = strrchr(name, '.');
-                            if (!e || strcmp(e, ".py") != 0) continue;
-                            char modname[256];
-                            snprintf(modname, sizeof(modname), "%.*s", (int)(e - name), name);
-                            if (cur_word[0] && strncmp(modname, cur_word, strlen(cur_word)) != 0) continue;
-                            lsp_list_add(&ed->completions, &ed->completion_count, &cap,
-                                         modname, LSP_KIND_TYPE, LSP_VIS_PUBLIC,
-                                         "python module", NULL, b->path);
-                        }
-                        closedir(d);
-                    }
-                    lsp_list_clear(&syms, &sym_count);
-                    free(text);
-                    ed->completion_visible = (ed->completion_count > 0);
-                    return;
-                }
-            }
-
-            /* Normal Python: keyword + builtin + raylib fonksiyonları */
-            if (!last_dot) {
-                for (int ki = 0; gcl_python_keywords[ki]; ki++) {
-                    if (cur_word[0] && strncmp(gcl_python_keywords[ki], cur_word, strlen(cur_word)) != 0) continue;
-                    lsp_list_add(&ed->completions, &ed->completion_count, &cap,
-                                 gcl_python_keywords[ki], LSP_KIND_TYPE, LSP_VIS_PUBLIC,
-                                 "python keyword", NULL, b->path);
-                }
-                for (int pi = 0; gcl_python_raylib_names[pi]; pi++) {
-                    if (cur_word[0] && strncmp(gcl_python_raylib_names[pi], cur_word, strlen(cur_word)) != 0) continue;
-                    lsp_list_add(&ed->completions, &ed->completion_count, &cap,
-                                 gcl_python_raylib_names[pi], LSP_KIND_FUNC, LSP_VIS_PUBLIC,
-                                 "raylib function", NULL, b->path);
-                }
-                lsp_list_clear(&syms, &sym_count);
-                free(text);
-                ed->completion_visible = (ed->completion_count > 0);
-                return;
-            }
-        }
-    }
 
     /* Preprocessor direktifleri tamamlama: #native, #include, #lib, #extern */
     {
@@ -918,7 +808,7 @@ static void editor_show_completion_legacy(Editor *ed, int manual) {
         module_name[mod_len] = '\0';
         editor_trim_inplace(module_name);
 
-        /* #native modül üyeleri (Math., Stdio., Embed., Raylib., Raygui.) */
+        /* #native modül üyeleri (Math., Stdio., Raylib., Raygui.) */
         int native_found = 0;
         if (strcmp(module_name, "Math") == 0) {
             for (int mi = 0; gcl_native_math_members[mi]; mi++) {
@@ -934,14 +824,6 @@ static void editor_show_completion_legacy(Editor *ed, int manual) {
                 lsp_list_add(&ed->completions, &ed->completion_count, &cap,
                              gcl_native_stdio_members[mi], LSP_KIND_FUNC, LSP_VIS_PUBLIC,
                              "Stdio member", native_member_params(gcl_native_stdio_members[mi]), b->path);
-            }
-            native_found = 1;
-        } else if (strcmp(module_name, "Embed") == 0) {
-            for (int mi = 0; gcl_native_embed_members[mi]; mi++) {
-                if (cur_word[0] && !editor_match_cur(gcl_native_embed_members[mi], cur_word)) continue;
-                lsp_list_add(&ed->completions, &ed->completion_count, &cap,
-                             gcl_native_embed_members[mi], LSP_KIND_FUNC, LSP_VIS_PUBLIC,
-                             "Embed member", NULL, b->path);
             }
             native_found = 1;
         } else if (strcmp(module_name, "Raylib") == 0) {
@@ -1041,7 +923,7 @@ static void editor_show_completion_legacy(Editor *ed, int manual) {
                              gcl_builtin_types[pi], LSP_KIND_TYPE, LSP_VIS_PUBLIC,
                              "type", NULL, b->path);
             }
-            /* #native modülleri (Math/Stdio/Embed/Raylib/Raygui) normal kod
+            /* #native modülleri (Math/Stdio/Raylib/Raygui) normal kod
                içinde de tanınsın: 'Stdio' yazıp Ctrl+Space denildiğinde eskiden
                "there is no 'Stdio'" çıkıyordu; modül adı yalnızca `#native <X>`
                satırında görünüyordu (todo #2). Üye erişimi (Stdio.printf) için
@@ -1365,7 +1247,7 @@ void editor_insert_tab(Editor *ed) {
     gcl_ide_buffer_end_edit(b);
 }
 
-/* Enter: yeni satır + otomatik gövde girintisi (Python/GCL).
+/* Enter: yeni satır + otomatik gövde girintisi (GCL).
    - Geçerli satırın baştaki boşluğu kopyalanır.
    - Satırın imlece kadarki son anlamlı karakteri ':' ise bir girinti birimi eklenir.
    - İmleçten sonraki ilk anlamlı karakter kapatıcıysa ({ } ) ]) girinti eklenmez.
@@ -1647,16 +1529,6 @@ void editor_show_completion(Editor *ed, int manual) {
 
     GclIdeBuffer *b = editor_cur(ed);
     if (!b || ed->tab_count <= 0) return;
-
-    /* GCL dışı diller (Lua/Python) için kapsam/tip motoru devrede değil;
-       eski satır-bazlı yola düşülür (opsiyonel faz, §9). */
-    if (b->path) {
-        const char *ext = strrchr(b->path, '.');
-        if (ext && (strcmp(ext, ".py") == 0 || strcmp(ext, ".lua") == 0)) {
-            editor_show_completion_legacy(ed, manual);
-            return;
-        }
-    }
 
     char *text = editor_buffer_text_cstr(b);
     if (!text) return;

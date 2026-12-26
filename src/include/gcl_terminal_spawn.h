@@ -2,18 +2,13 @@
  * gcl_terminal_spawn.h — Bir komutu AYRI bir terminal penceresinde baslatma.
  *
  * "#pragma commandline" ile isaretlenmis programlar terminal uygulamasidir.
- * Boyle bir program Embed.Run(type="lua"/"python") cagirdiginda Lua/Python
- * runtime'lari ayni konsolu paylasmaz; her biri KENDI terminal penceresinde
- * acilir (ornek: examples/gcl_simple_syntax/11_scanf_commandline_test.gcsf ->
- * "eger Embeded.run ile python ve lua var ise onlar icinde ayri terminal
- *  acilir ve orada baslatilir").
  *
  *   Windows : CreateProcessA(..., CREATE_NEW_CONSOLE, ...)
  *   POSIX   : x-terminal-emulator / konsole / xfce4-terminal / gnome-terminal /
  *             xterm sirayla denenir (GCL_TERMINAL_CMD ile kullanici secer).
  *
  * Bu baslik header-only'dir: hem gcl.exe (kendini yeniden baslatma) hem de
- * Library altindaki .dll / .so modulleri (Embed) ayni kodu kullanir.
+ * Terminal baslatma yardimcilari.
  */
 
 #ifndef GCL_TERMINAL_SPAWN_H
@@ -24,7 +19,7 @@
 #include <string.h>
 
 /* Terminal uygulamasi modu isareti — #pragma commandline gorulunce set edilir
-   ve alt sureclere (Lua/Python) miras kalir. */
+   alt sureclere de aktarilir. */
 #define GCL_TERMINAL_ENV "GCL_TERMINAL"
 
 #ifdef _WIN32

@@ -110,22 +110,78 @@ void textbox_process(char *buf, size_t bufsz, size_t *caret, size_t *sel) {
     }
 }
 
-int ui_button(Rectangle r, const char *label, const GclIdeTheme *t, int font_sz) {
-    /* Auto-grow to fit the text width: shift x left so the right edge stays fixed. */
-    int tw = MeasureText(label, font_sz);
-    float needed = (float)(tw + 16);
-    if (r.width < needed) {
-        r.x -= (needed - r.width);
-        r.width = needed;
+void ui_draw_centered_label(Rectangle r, const char *label,
+                            const GclIdeTheme *t, int font_sz, Color color) {
+    int fitted = font_sz;
+    int available = (int)r.width - 16;
+    int text_w;
+    if (!label || !label[0] || available <= 0) return;
+    if (fitted < 8) fitted = 8;
+    text_w = MeasureText(label, fitted);
+    while (text_w > available && fitted > 8) {
+        fitted--;
+        text_w = MeasureText(label, fitted);
     }
+    DrawText(label,
+        (int)(r.x + (r.width - (float)text_w) * 0.5f),
+        (int)(r.y + (r.height - (float)fitted) * 0.5f), fitted, color);
+    (void)t;
+}
+
+int ui_button(Rectangle r, const char *label, const GclIdeTheme *t, int font_sz) {
     bool hover = CheckCollisionPointRec(GetMousePosition(), r);
     bool pressed = hover && IsMouseButtonDown(MOUSE_BUTTON_LEFT);
     Color bg = pressed ? t->selection : (hover ? t->accent : t->panel_bg);
     DrawRectangleRec(r, bg);
     DrawRectangleLinesEx(r, 1.0f, t->accent);
-    DrawText(label, (int)(r.x + (r.width - tw) / 2), (int)(r.y + (r.height - font_sz) / 2), font_sz,
-             pressed ? WHITE : (hover ? WHITE : t->text));
+    ui_draw_centered_label(r, label, t, font_sz,
+                           pressed || hover ? WHITE : t->text);
     return hover && IsMouseButtonPressed(MOUSE_BUTTON_LEFT);
+}
+
+void ui_vertical_scrollbar(Rectangle track, float content_size,
+                           float viewport_size, float *scroll,
+                           int *dragging, int reverse,
+                           const GclIdeTheme *t) {
+    float max_scroll;
+    float thumb_h;
+    float thumb_y;
+    float logical_scroll;
+    Rectangle thumb;
+    Vector2 mouse = GetMousePosition();
+    if (!scroll || !dragging || !t || track.width <= 0.0f ||
+        track.height <= 0.0f || content_size <= viewport_size ||
+        viewport_size <= 0.0f) {
+        if (dragging) *dragging = 0;
+        return;
+    }
+    max_scroll = content_size - viewport_size;
+    logical_scroll = reverse ? max_scroll - *scroll : *scroll;
+    if (logical_scroll < 0.0f) logical_scroll = 0.0f;
+    if (logical_scroll > max_scroll) logical_scroll = max_scroll;
+    thumb_h = track.height * viewport_size / content_size;
+    if (thumb_h < 22.0f) thumb_h = 22.0f;
+    if (thumb_h > track.height) thumb_h = track.height;
+    thumb_y = track.y + (track.height - thumb_h) *
+        (logical_scroll / max_scroll);
+    thumb = (Rectangle){ track.x, thumb_y, track.width, thumb_h };
+
+    DrawRectangleRec(track, t->popup_bg);
+    DrawRectangleRec(thumb, CheckCollisionPointRec(mouse, thumb)
+        ? t->accent : t->gutter);
+
+    if (IsMouseButtonPressed(MOUSE_BUTTON_LEFT) &&
+        CheckCollisionPointRec(mouse, track))
+        *dragging = 1;
+    if (*dragging && IsMouseButtonDown(MOUSE_BUTTON_LEFT)) {
+        float ratio = (mouse.y - track.y - thumb_h * 0.5f) /
+                      fmaxf(1.0f, track.height - thumb_h);
+        if (ratio < 0.0f) ratio = 0.0f;
+        if (ratio > 1.0f) ratio = 1.0f;
+        logical_scroll = ratio * max_scroll;
+        *scroll = reverse ? max_scroll - logical_scroll : logical_scroll;
+    }
+    if (IsMouseButtonReleased(MOUSE_BUTTON_LEFT)) *dragging = 0;
 }
 
 int ui_checkbox(Rectangle r, const char *label, int checked, const GclIdeTheme *t, int font_sz) {

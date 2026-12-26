@@ -75,13 +75,7 @@ void gcl_project_load(GclProject *p, const char *workspace) {
     copy_str(p->include_path, sizeof(p->include_path), "include");
     copy_str(p->lib_path, sizeof(p->lib_path), "lib");
     copy_str(p->external_path, sizeof(p->external_path), "external");
-    copy_str(p->lua_import_path, sizeof(p->lua_import_path), "scripts");
-    copy_str(p->python_import_path, sizeof(p->python_import_path), "scripts");
     copy_str(p->asset_path, sizeof(p->asset_path), "assets");
-    copy_str(p->lua_main, sizeof(p->lua_main), "main.lua");
-    copy_str(p->python_main, sizeof(p->python_main), "main.py");
-    p->open_lua = 0;
-    p->open_python = 0;
     p->valid = 0;
 
     if (!workspace || !workspace[0]) return;
@@ -100,18 +94,8 @@ void gcl_project_load(GclProject *p, const char *workspace) {
         copy_str(p->lib_path, sizeof(p->lib_path), tmp);
     if (json_get_string(json, "gcl_external_path", tmp, sizeof(tmp)))
         copy_str(p->external_path, sizeof(p->external_path), tmp);
-    if (json_get_string(json, "lua_import_path", tmp, sizeof(tmp)))
-        copy_str(p->lua_import_path, sizeof(p->lua_import_path), tmp);
-    if (json_get_string(json, "python_import_path", tmp, sizeof(tmp)))
-        copy_str(p->python_import_path, sizeof(p->python_import_path), tmp);
     if (json_get_string(json, "raylib_asset_directory_path", tmp, sizeof(tmp)))
         copy_str(p->asset_path, sizeof(p->asset_path), tmp);
-    if (json_get_string(json, "lua_main_file", tmp, sizeof(tmp)))
-        copy_str(p->lua_main, sizeof(p->lua_main), tmp);
-    if (json_get_string(json, "python_main_file", tmp, sizeof(tmp)))
-        copy_str(p->python_main, sizeof(p->python_main), tmp);
-    p->open_lua    = json_get_bool(json, "open_lua", 0);
-    p->open_python = json_get_bool(json, "open_python", 0);
 }
 
 int gcl_project_list_dir(const char *dir, const char *ext,

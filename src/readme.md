@@ -13,105 +13,28 @@ the overflow behaviour stops being surprising.
 
 Source files use the `.gcsf` extension.
 
-## ECS scene data
-
-New projects initialize an `ecs` object in `project.gcdata`. It is versioned
-JSON data, separate from GCL source, so the editor can update entity/component
-values without rewriting game code:
-
-```json
-{
-  "ecs": {
-    "schema_version": 1,
-    "entities": [
-      {
-        "id": "crate-01",
-        "components": {
-          "transform": {
-            "position": [0, 0, 0],
-            "rotation_degrees": [0, 0, 0],
-            "scale": [1, 1, 1]
-          },
-          "static_model": { "asset": "assets/crate.obj" }
-        }
-      }
-    ]
-  }
-}
-```
-
-The first runtime foundation is a generational entity handle and a packed
-transform component store. The scene backend can now load/save ECS data in
-`project.gcdata`, preserving unrelated project fields. A separate preview
-process can render static models. The scene API also supports entity
-create/delete and Transform/model-reference changes. The IDE can start and
-stop the separate preview process, but live scene editing/IPC is not connected
-yet. The FPS demo remains until the new path replaces it. See the [IDE 3D
-backend roadmap](./ide/3d_backend_roadmap.md) for planned scene, renderer,
-worker-thread, and optimization milestones.
-
-A separate preview executable is built at
-`_temp/language-build/<platform>/gcl-engine[.exe]`. Run
-`_temp/language-build/<platform>/gcl-engine project.gcdata` to open a scene.
-Static OBJ and glTF model loading uses the bundled Raylib loader; live scene
-editing/IPC is not connected yet. The same preview is also available from the
-terminal with `gcl -engine project.gcdata`.
-
 ---
 
 ## Running it
 
-The build chain lives in `src/makefile.py`. From the repository root, run:
+Build from the repository root with CMake.
 
-```
-python3 src/makefile.py
-```
-
-That pulls the dependencies into `_temp/<os>/` (Lua, the Python embed, Raylib, Raygui,
-FreeFont) and produces this tree under `_temp/language-build/<os>/`:
-
-```
-build/<os>/
-    gcl(.exe)
-    Library/
-        Math.(dll|so)
-        Stdio.(dll|so)
-        Embed.(dll|so)
-        Raylib.(dll|so)
-        Raygui.(dll|so)
-        Embeded/
-            Lua_Runtime/
-                lua, LuaRaylib, LuaRaygui
-            Python_Runtime/
-                Python, PyRaylib, PyRaygui, Python/ (stdlib), gcl.pyd
-    Programs/
-        ide.(dll|so)
-    Assets/
-        FreeMono.ttf
+```sh
+cmake -S . -B build
+cmake --build build --parallel
+ctest --test-dir build --output-on-failure
 ```
 
-`gcl.exe` is deliberately small — it only contains the GCL language itself. The IDE is a
-separate library (`Programs/ide`) and the Lua/Python runtimes are loaded dynamically out
-of `Library/Embed`, so neither of them inflates the CLI binary.
-
-The command line:
+The executable is in `build/bin/`. Native modules are in `Library/` and the
+editor is in `Programs/`. See the root README for dependency options.
 
 ```
 gcl -ide [file]
 gcl -debug -run file.gcsf
-gcl -luarun file.lua
-gcl -pyrun file.py
-gcl -engine project.gcdata
-run file.gcsf [args...]
-luarun file.lua
-pyrun file.py
+gcl -run file.gcsf [args...]
 gcl -build project.gcdata [-o dir]
-gcl -new path [--lua] [--luaraylib] [--python] [--pyraylib]
-gcl -pyhost <port>
+gcl -new path [--raylib|--no-raylib]
 ```
-
-The standalone aliases are created by the Linux installer. They invoke the
-same GCL, Lua and Python run paths as their `gcl`-prefixed equivalents.
 
 With no arguments it opens the IDE. Unless the executable finds a `.gcBundle` sitting next
 to itself — that is a project produced by `-build`, and in that case it runs the
@@ -321,7 +244,7 @@ int main() {
 The IDE is a GUI application and launches child processes without a console. In that
 situation a `scanf` would block forever waiting for input. If the pragma is present, the
 program re-launches itself in the operating system's terminal. It also sets `GCL_TERMINAL=1`,
-so any Lua/Python runtime started afterwards opens its own separate window.
+for the terminal session.
 
 Spelling variants are accepted: `commandline`, `commendline` (that was the original spelling
 in the example file, so I kept it working), and `cmdline`.
@@ -807,7 +730,7 @@ The `sizeof(array) / sizeof(array[0])` idiom is the standard way to get a count.
 
 ## Native modules
 
-The bundled modules are `Math`, `Stdio`, `Embed`, `Raylib` and `Raygui`. You declare the ones
+The bundled modules are `Math`, `Stdio`, `Raylib` and `Raygui`. You declare the ones
 you use with `#native`, then call members as `Module.member(...)`.
 
 ### Math
@@ -1766,68 +1689,6 @@ Raylib.GetCollisionRec
 
 <!--RAYLIB_CONT_4-->
 
-### Embed
-
-`Embed` runs the Lua and Python runtimes and lets you share variables with them. See the next
-section.
-
----
-
-## Embed: Lua and Python
-
-`Embed` is how GCL talks to Lua and Python. It starts their runtimes as separate processes and
-lets you pass values back and forth.
-
-```
-#native <Embed>
-#native <Stdio>
-
-int main() {
-    Embed.SendValue(type="python", name="score", value="42");
-    Embed.SendValue(type="lua",    name="speed", value="3.14");
-
-    Embed.Run(type="lua");
-    Embed.Run(type="python");
-
-    double from_py = Embed.GetValue(type="python", name="score");
-    Stdio.printf("python score: {}\n", from_py);
-
-    Embed.Stop(type="lua");
-    Embed.Stop(type="python");
-    return 0;
-}
-```
-
-The interface:
-
-```
-Embed.Run(type="lua" | "python");        // start the runtime
-Embed.Stop(type="lua" | "python");       // stop it and wait for it to exit
-Embed.IsActive(type="lua" | "python");   // 1 or 0
-Embed.SendValue(type="...", name="v", value="data");
-Embed.GetValue(type="...", name="v");    // returns a double
-```
-
-How it actually works: `Run` launches a child `gcl` process running `scripts/main.lua` or
-`scripts/main.py` from the project directory. On a terminal-app program each child gets its
-own console window. `Stop` waits for that child to finish.
-
-Because these are separate processes, they cannot share memory, so variable exchange goes
-through a small shared store file, `gcl_shared.state`, written under the project directory.
-`SendValue` writes into it and `GetValue` reads back. Note that `GetValue` returns a
-`double`, so only numeric values round-trip cleanly; a string value is parsed with `atof` on
-the way back.
-On POSIX, the store is created with user-only permissions and symbolic-link paths are refused.
-
-There is a real-time sharing pattern used in the Lua-vs-Python pong demo — call `SendValue`
-inside your game loop and the other side reads it out every frame. That demo lives in
-`language/examples/demo_pong_lua_vs_python/`.
-
-One limit to keep in mind: only one process per runtime type. You can run Lua and Python at
-the same time, but not two Luas.
-
----
-
 ## Project layout
 
 `gcl -new <path>` scaffolds a project. The structure it creates:
@@ -1840,7 +1701,6 @@ ProjectName/
     include/              .gcsf files for #include
     lib/                  .gclib files
     out/                  project_name and project_name.gcBundle after -build
-    scripts/              main.lua, main.py
     main.gcsf
     project.gcdata
 ```
@@ -1857,18 +1717,10 @@ The project file is JSON:
   "developer_name": "developer",
   "version": 0.100,
   "icon": "assets/icon.png",
-  "open_lua": true,
-  "open_lua_raylib": true,
-  "open_python": true,
-  "open_python_raylib": true,
   "single_bundle": false,
-  "lua_main_file": "main.lua",
-  "python_main_file": "main.py",
   "gcl_include_path": "include",
   "gcl_lib_path": "lib",
   "gcl_external_path": "external",
-  "python_import_path": "scripts",
-  "lua_import_path": "scripts",
   "raylib_asset_directory_path": "assets"
 }
 ```
@@ -1905,8 +1757,8 @@ The runtime uses a few environment variables you may want to set:
 
 | Variable | Purpose |
 | --- | --- |
-| `GCL_PROJECT_DIR` | project root; Lua/Python child processes find `scripts/main.lua`/`main.py` through this |
-| `GCL_SHARED_FILE` | path to `gcl_shared.state`, the shared value store for Embed |
+| `GCL_PROJECT_DIR` | project root used for assets and source resolution |
+| `GCL_SHARED_FILE` | path to `gcl_shared.state`, the shared value store |
 | `GCL_TERMINAL` | set to `1` under `#pragma commandline`; children open their own terminals |
 | `GCL_TERMINAL_CMD` | (Linux) override the terminal emulator used for spawning |
 | `GCL_EXE_PATH` | path to `gcl.exe`; the IDE uses it to invoke `-run`/`-new`/`-build` |

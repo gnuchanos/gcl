@@ -2,7 +2,7 @@
  * complete_project.h — Proje modeli (§8).
  *
  * `project.gcdata` sürücüsü okunur (include/lib/external/scripts/assets
- * yolları, lua/python bayrakları) ve proje sembolleri (include zinciri,
+ * yolları) ve proje sembolleri (include zinciri,
  * main.gcsf) kapsama (scope) aktarılır.
  */
 #ifndef GCL_COMPLETE_PROJECT_H
@@ -22,13 +22,7 @@ typedef struct {
     char include_path[512];        /* varsayılan "include"   */
     char lib_path[512];            /* varsayılan "lib"       */
     char external_path[512];       /* varsayılan "external"  */
-    char lua_import_path[512];     /* varsayılan "scripts"   */
-    char python_import_path[512];  /* varsayılan "scripts"   */
     char asset_path[512];          /* varsayılan "assets"    */
-    char lua_main[256];            /* "main.lua"             */
-    char python_main[256];         /* "main.py"              */
-    int  open_lua;
-    int  open_python;
     int  valid;                    /* project.gcdata bulundu mu */
 } GclProject;
 

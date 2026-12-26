@@ -27,7 +27,7 @@ char *gcl_ide_native_dialog(int save, const char *initial_dir) {
     ofn.lpstrFile = file;
     ofn.nMaxFile = sizeof(file);
     ofn.lpstrInitialDir = dir[0] ? dir : NULL;
-    ofn.lpstrFilter = "All Files\0*.*\0Text Files\0*.txt;*.gcsf;*.lua;*.c;*.h;*.md\0\0";
+    ofn.lpstrFilter = "All Files\0*.*\0Text Files\0*.txt;*.gcsf;*.c;*.h;*.md\0\0";
     ofn.nFilterIndex = 1;
     ofn.lpstrTitle = save ? "Save File" : "Open File";
     ofn.lpstrDefExt = "txt";
@@ -42,12 +42,6 @@ char *gcl_ide_native_dialog(int save, const char *initial_dir) {
         return r;
     }
     return NULL;
-}
-
-char *gcl_engine_native_dialog(int save, const char *initial_dir,
-                               int *dialog_available) {
-    if (dialog_available) *dialog_available = 1;
-    return gcl_ide_native_dialog(save, initial_dir);
 }
 
 char *gcl_ide_native_dialog_folder(char *out, size_t outsz) {
@@ -229,34 +223,6 @@ char *gcl_ide_native_dialog(int save, const char *initial_dir) {
             if (r) memcpy(r, line, l + 1);
             return r;
         }
-    }
-    return NULL;
-}
-
-char *gcl_engine_native_dialog(int save, const char *initial_dir,
-                               int *dialog_available) {
-    if (dialog_available) *dialog_available = 0;
-    if (has_cmd("zenity")) {
-        char filename_arg[4096];
-        snprintf(filename_arg, sizeof(filename_arg), "--filename=%s/",
-                 initial_dir ? initial_dir : ".");
-        char *open_args[] = { "zenity", "--file-selection", filename_arg,
-                              NULL };
-        char *save_args[] = { "zenity", "--file-selection", "--save",
-                              "--confirm-overwrite", filename_arg, NULL };
-        if (dialog_available) *dialog_available = 1;
-        return run_capture(save ? save_args : open_args);
-    }
-    if (has_cmd("kdialog")) {
-        char dirname[4096];
-        snprintf(dirname, sizeof(dirname), "%s/",
-                 initial_dir ? initial_dir : ".");
-        char *open_args[] = { "kdialog", "--getopenfilename", dirname, "*",
-                              NULL };
-        char *save_args[] = { "kdialog", "--getsavefilename", dirname, "*",
-                              NULL };
-        if (dialog_available) *dialog_available = 1;
-        return run_capture(save ? save_args : open_args);
     }
     return NULL;
 }

@@ -179,29 +179,11 @@ const char *gcl_keywords[] = {
     NULL
 };
 
-const char *lua_keywords[] = {
-    "and","break","do","else","elseif","end","false","for","function","goto",
-    "if","in","local","nil","not","or","repeat","return","then","true","until","while",
-    NULL
-};
-
-const char *python_keywords[] = {
-    "and","as","assert","async","await","break","class","continue","def","del","elif",
-    "else","except","finally","for","from","global","if","import","in","is","lambda",
-    "nonlocal","not","or","pass","raise","return","try","while","with","yield",
-    "None","True","False","self","cls",
-    NULL
-};
-
 int gcl_is_keyword_for(const char *w, const char *lang) {
+    (void)lang;
     if (!w) return 0;
-    const char **list;
-    if (lang && strcmp(lang, "python") == 0) list = python_keywords;
-    else if (lang && strcmp(lang, "lua") == 0) list = lua_keywords;
-    else list = gcl_keywords;
-    for (int i = 0; list[i]; i++) {
-        if (strcmp(w, list[i]) == 0) return 1;
-    }
+    for (int i = 0; gcl_keywords[i]; i++)
+        if (strcmp(w, gcl_keywords[i]) == 0) return 1;
     return 0;
 }
 
@@ -219,39 +201,12 @@ int gcl_ident_char(char c) { return gcl_is_alpha(c) || gcl_is_digit(c); }
 int gcl_token_type(const char *line, size_t len, size_t start, size_t *tok_len, const char *lang) {
     (void)len;
     char c = line[start];
-    int is_py = lang && strcmp(lang, "python") == 0;
-    int is_lua = lang && strcmp(lang, "lua") == 0;
-
-    /* Python: # yorum (GCL'de preproc değil) */
-    if (is_py && c == '#') {
-        size_t i = start;
-        while (i < len && line[i] != '\n' && line[i] != '\r') i++;
-        *tok_len = i - start;
-        return 5;
-    }
-    /* Lua: -- yorum */
-    if (is_lua && c == '-' && start + 1 < len && line[start+1] == '-') {
-        size_t i = start;
-        while (i < len && line[i] != '\n' && line[i] != '\r') i++;
-        *tok_len = i - start;
-        return 5;
-    }
     /* GCL preproc / include */
     if (c == '#') {
         size_t i = start;
         while (i < len && line[i] != '\n' && line[i] != '\r') i++;
         *tok_len = i - start;
         return 6;
-    }
-    /* Triple-quote string: """ ... """ veya ''' ... ''' (Python) */
-    if ((c == '"' || c == '\'') && start + 2 < len && line[start+1] == c && line[start+2] == c) {
-        size_t i = start + 3;
-        while (i + 2 < len) {
-            if (line[i] == c && line[i+1] == c && line[i+2] == c) { i += 3; break; }
-            i++;
-        }
-        *tok_len = i - start;
-        return 2;
     }
     /* string */
     if (c == '"' || c == '\'') {
@@ -285,27 +240,6 @@ int gcl_token_type(const char *line, size_t len, size_t start, size_t *tok_len, 
         memcpy(word, line + start, wl);
         word[wl] = '\0';
 
-        /* Önceki anlamlı kelime def/class ise, bu identifier function/class adıdır */
-        if ((is_py || is_lua) && start > 0) {
-            size_t p = start;
-            while (p > 0 && (line[p-1] == ' ' || line[p-1] == '\t')) p--;
-            if (p > 0 && gcl_ident_char(line[p-1])) {
-                size_t q = p;
-                while (q > 0 && gcl_ident_char(line[q-1])) q--;
-                char pword[256];
-                size_t pw = p - q;
-                if (pw < sizeof(pword)) {
-                    memcpy(pword, line + q, pw); pword[pw] = '\0';
-                    if (strcmp(pword, "def") == 0) return 8;
-                    if (strcmp(pword, "class") == 0) return 9;
-                }
-            }
-        }
-        /* __init__ gibi dunder metod adları → function */
-        if (is_py && wl >= 4 && word[0] == '_' && word[1] == '_' &&
-            word[wl-1] == '_' && word[wl-2] == '_') {
-            return 8;
-        }
         return gcl_is_keyword_for(word, lang) ? 1 : 7;
     }
     *tok_len = 1;

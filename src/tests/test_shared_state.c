@@ -1,4 +1,7 @@
 #include "../embed/gcl_shared_state.h"
+#ifndef _WIN32
+#include <sys/wait.h>
+#endif
 
 #ifdef _WIN32
 #define GCL_TEST_STATE_PATH "src\\tests\\gcl_shared_state_test.state"
@@ -68,6 +71,23 @@ int main(void) {
         failed = 1;
     }
 
+#ifndef _WIN32
+    /* An abandoned file lock must not block subsequent writers. */
+    pid_t child = fork();
+    if (child == 0) {
+        int fd = open(GCL_TEST_STATE_PATH, O_RDWR);
+        if (fd < 0 || flock(fd, LOCK_EX) != 0) _exit(1);
+        _exit(0); /* the OS releases the independently opened file lock */
+    }
+    int status = 0;
+    if (child < 0 || waitpid(child, &status, 0) != child ||
+        !WIFEXITED(status) || WEXITSTATUS(status) != 0) failed = 1;
+    else {
+        alarm(5);
+        if (!gcl_shared_set("after-crash", "ok")) failed = 1;
+        alarm(0);
+    }
+#endif
     gcl_shared_cleanup();
     remove(GCL_TEST_STATE_PATH);
 #ifndef _WIN32

@@ -1,0 +1,22 @@
+#native <Stdio>
+
+int add(int a, int b) {
+    return a + b;
+}
+
+int factorial(int n) {
+    if (n <= 1) {
+        return 1;
+    }
+    return n * factorial(n - 1);
+}
+
+int main() {
+    int sum = add(3, 4);
+    int result = factorial(5);
+
+    Stdio.printf("add: {}\n", sum);
+    Stdio.printf("factorial: {}\n", result);
+
+    return 0;
+}

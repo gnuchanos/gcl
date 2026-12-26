@@ -4,17 +4,13 @@
  * Usage (simple_doc.md):
  *   gcl -ide [file]                 start the IDE
  *   gcl -debug -run file.gcsf       run a GCL script
- *   gcl -luarun file.lua            run a Lua script
- *   gcl -pyrun file.py              run a Python script
  *   run file.gcsf                   run a GCL script (installed alias)
- *   luarun file.lua                 run a Lua script (installed alias)
- *   pyrun file.py                   run a Python script (installed alias)
- *   gcl -engine project.gcdata    open a scene in the 3D preview
  *   gcl -build project.gcdata -o d  build a project (exe + gcBundle)
- *   gcl -new path [--lua|--python]  create a project skeleton
+ *   gcl -new path [--raylib|--no-raylib]  create a project skeleton
  */
 
 #define _GNU_SOURCE   /* for the realpath prototype (POSIX.1-2008; required under -std=c99) */
+#include <ctype.h>
 #include <errno.h>
 #include <stdio.h>
 #include <stdint.h>
@@ -22,20 +18,28 @@
 #include <string.h>
 #include <sys/stat.h>
 
+#if defined(__APPLE__) && !defined(_WIN32)
+#include <mach-o/dyld.h>
+#endif
+
 #ifdef _WIN32
 #include <process.h>
 #include <direct.h>
+#include <io.h>
 #include <windows.h>
 #define POPEN  _popen
 #define PCLOSE _pclose
 #else
+#include <fcntl.h>
 #include <unistd.h>
 #include <sys/wait.h>
 #include <errno.h>
 #include <dlfcn.h>
 #include <dirent.h>
+#include <spawn.h>
 #define POPEN  popen
 #define PCLOSE pclose
+extern char **environ;
 #endif
 
 /* global argv so the IDE can locate its own exe */
@@ -46,8 +50,8 @@ extern int gcl_debug;
 
 /* GCL SimpleRunner — lexer→parser→runner */
 #include "gcl_simple_runner.h"
+#include "gcl_legacy.h"
 
-/* Embedded runtimes (-luarun / -pyrun CLI modes) — now loaded DYNAMICALLY from Embed.dll */
 #include "gcl_shared_state.h"
 
 /* Project icon — default icon for `gcl -new` + build-time exe icon (gcl_icon.c) */
@@ -72,6 +76,18 @@ static void get_exe_dir(char *out, size_t outsz) {
     if (n > 0) {
         char *es = strrchr(out, '\\');
         if (!es) es = strrchr(out, '/');
+        if (es) *es = '\0';
+    }
+#elif defined(__EMSCRIPTEN__)
+    snprintf(out, outsz, ".");
+#elif defined(__APPLE__)
+    char executable[4096];
+    uint32_t executable_size = (uint32_t)sizeof(executable);
+    if (_NSGetExecutablePath(executable, &executable_size) == 0) {
+        char resolved[4096];
+        const char *path = realpath(executable, resolved) ? resolved : executable;
+        snprintf(out, outsz, "%s", path);
+        char *es = strrchr(out, '/');
         if (es) *es = '\0';
     }
 #else
@@ -120,61 +136,6 @@ static void get_exe_dir(char *out, size_t outsz) {
     }
 #endif
     if (!out[0]) snprintf(out, outsz, ".");
-}
-
-static int run_engine(int argc, char **argv) {
-    char exe_dir[4096] = { 0 };
-    char engine_path[8192];
-    char **engine_argv;
-    int written;
-    int i;
-    if (argc < 1 || !argv) {
-        fprintf(stderr, "usage: gcl -engine <project.gcdata> [engine options]\n");
-        return 2;
-    }
-    get_exe_dir(exe_dir, sizeof(exe_dir));
-#ifdef _WIN32
-    written = snprintf(engine_path, sizeof(engine_path),
-                       "%s\\gcl-engine.exe", exe_dir);
-#else
-    written = snprintf(engine_path, sizeof(engine_path),
-                       "%s/gcl-engine", exe_dir);
-#endif
-    if (written < 0 || (size_t)written >= sizeof(engine_path)) {
-        fprintf(stderr, "Error: gcl-engine path is too long\n");
-        return 1;
-    }
-    engine_argv = (char **)calloc((size_t)argc + 1, sizeof(*engine_argv));
-    if (!engine_argv) {
-        fprintf(stderr, "Error: out of memory while starting gcl-engine\n");
-        return 1;
-    }
-    engine_argv[0] = engine_path;
-    for (i = 0; i < argc; ++i) engine_argv[i + 1] = argv[i];
-#ifdef _WIN32
-    {
-        intptr_t result = _spawnv(_P_WAIT, engine_path,
-                                  (const char *const *)engine_argv);
-        if (result == -1) {
-            int error_code = errno;
-            fprintf(stderr, "Error: could not start gcl-engine '%s': %s\n",
-                    engine_path, strerror(error_code));
-            free(engine_argv);
-            return 127;
-        }
-        free(engine_argv);
-        return (int)result;
-    }
-#else
-    execv(engine_path, engine_argv);
-    {
-        int error_code = errno;
-        fprintf(stderr, "Error: could not start gcl-engine '%s': %s\n",
-                engine_path, strerror(error_code));
-    }
-    free(engine_argv);
-    return 127;
-#endif
 }
 
 static int run_ide(const char *path) {
@@ -365,58 +326,231 @@ static int run_interpreter(const char *path, const char *interp) {
 }
 
 /* ---------- Run a GCL script: the real lexer→parser→runner pipeline ---------- */
-static int run_gcl(const char *path, int script_argc, char **script_argv) {
-    char *src = read_file(path);
-    if (!src) { fprintf(stderr, "Error: cannot read '%s'\n", path); return 1; }
-    /* base_dir = the directory containing the file (for include resolution).
-       Always produce an ABSOLUTE path: when a relative path or just a file name
-       is given, resolve it against the working directory. Embed.Run subprocesses
-       look for the script via GCL_PROJECT_DIR; if the path stays relative, wrong
-       paths like "D:/scripts/main.lua" are produced. */
-    char base_dir[4096];
-    {
-        char dir_tmp[4096];
-        snprintf(dir_tmp, sizeof(dir_tmp), "%s", path);
-        char *slash = path_last_sep(dir_tmp);
-        if (slash) *slash = '\0';
-        else {
-            /* file name only → working directory */
-            snprintf(dir_tmp, sizeof(dir_tmp), ".");
+static int has_c_source_suffix(const char *path) {
+    if (!path) return 0;
+    const char *ext = strrchr(path, '.');
+    return ext && (strcmp(ext, ".gcsf") == 0 || strcmp(ext, ".c") == 0 ||
+                   strcmp(ext, ".h") == 0);
+}
+
+static int looks_like_c_source(const char *path, const char *src) {
+    if (!path || !src) return 0;
+    const char *ext = strrchr(path, '.');
+    if (!ext) return 0;
+    if (strcmp(ext, ".c") == 0 || strcmp(ext, ".h") == 0) return 1;
+    if (strcmp(ext, ".gcsf") != 0) return 0;
+
+    /* GCL scripts also use C-shaped `main` declarations. A native module
+       directive identifies those files before the shared syntax is considered. */
+    const char *scan = src;
+    while (*scan) {
+        const char *end = strchr(scan, '\n');
+        size_t length = end ? (size_t)(end - scan) : strlen(scan);
+        const char *p = scan;
+        while ((size_t)(p - scan) < length && (*p == ' ' || *p == '\t')) p++;
+        if ((size_t)(p - scan) + 7 <= length && strncmp(p, "#native", 7) == 0)
+            return 0;
+        if ((size_t)(p - scan) + 8 <= length && strncmp(p, "#include", 8) == 0) {
+            const char *endp = scan + length;
+            const char *q = p + 8;
+            while (q < endp && (*q == ' ' || *q == '\t')) q++;
+            if (q < endp && (*q == '"' || *q == '<')) {
+                const char *close = memchr(q + 1, *q == '"' ? '"' : '>', (size_t)(endp - q - 1));
+                if (close && close - q > 5 && memcmp(close - 5, ".gcsf", 5) == 0)
+                    return 0;
+            }
         }
-#ifdef _WIN32
-        _fullpath(base_dir, dir_tmp, sizeof(base_dir));
-#else
-        if (realpath(dir_tmp, base_dir) == NULL)
-            snprintf(base_dir, sizeof(base_dir), "%s", dir_tmp);
-#endif
+        scan = end ? end + 1 : scan + length;
     }
-    /* Pass the project root and the shared store path to Embed.Run subprocesses
-       (gcl -luarun/-pyrun) via environment variables.
-       Project Run (IDE) already sets GCL_PROJECT_DIR to the project root; in
-       standalone -run, base_dir is used when this env is not set. */
+
+    /* A standard C header is a strong signal. GCL's #include normally names
+       another GCL source file, so this keeps ordinary GCL includes on the
+       existing interpreter path. */
+    const char *line = src;
+    while (*line) {
+        const char *end = strchr(line, '\n');
+        size_t length = end ? (size_t)(end - line) : strlen(line);
+        const char *p = line;
+        while ((size_t)(p - line) < length && (*p == ' ' || *p == '\t')) p++;
+        if ((size_t)(p - line) + 10 <= length && strncmp(p, "#include <", 10) == 0) {
+            const char *close = memchr(p + 10, '>', length - (size_t)(p + 10 - line));
+            if (close && close > p + 10 && close[-1] == 'h') return 1;
+        }
+        line = end ? end + 1 : line + length;
+    }
+
+    /* A .gcsf entry point uses C-like syntax. Use -crun or
+       #c_include true for headerless C sources. */
+    return 0;
+}
+
+static int line_is_c_include_directive(const char *src, size_t start, size_t end,
+                                       int *in_block_comment) {
+    size_t p = start;
+    int first_token = 1;
+    int is_directive = 0;
+    while (p < end) {
+        if (*in_block_comment) {
+            while (p + 1 < end && !(src[p] == '*' && src[p + 1] == '/')) p++;
+            if (p + 1 >= end) return 0;
+            p += 2;
+            *in_block_comment = 0;
+            continue;
+        }
+        if (src[p] == ' ' || src[p] == '\t' || src[p] == '\r') { p++; continue; }
+        if (p + 1 < end && src[p] == '/' && src[p + 1] == '*') {
+            p += 2;
+            *in_block_comment = 1;
+            continue;
+        }
+        if (p + 1 < end && src[p] == '/' && src[p + 1] == '/') return 0;
+        static const char directive[] = "#c_include true";
+        size_t directive_len = sizeof(directive) - 1;
+        if (first_token) {
+            if (end - p >= directive_len &&
+                memcmp(src + p, directive, directive_len) == 0 &&
+                (p + directive_len == end || src[p + directive_len] == ' ' ||
+                 src[p + directive_len] == '\t' || src[p + directive_len] == '\r' ||
+                 (p + directive_len + 1 < end && src[p + directive_len] == '/' &&
+                  (src[p + directive_len + 1] == '/' ||
+                   src[p + directive_len + 1] == '*')))) {
+                is_directive = 1;
+                p += directive_len;
+            } else {
+                first_token = 0;
+            }
+        } else if (is_directive) {
+            is_directive = 0;
+        }
+        if (src[p] == '"' || src[p] == '\'') {
+            char quote = src[p++];
+            while (p < end && src[p] != quote) {
+                if (src[p] == '\\' && p + 1 < end) p++;
+                p++;
+            }
+            if (p < end) p++;
+            first_token = 0;
+        } else {
+            p++;
+            first_token = 0;
+        }
+    }
+    return is_directive;
+}
+
+static int find_c_include_section(const char *src, size_t len,
+                                  size_t *gcl_len, size_t *c_start) {
+    size_t at = 0;
+    int found = 0;
+    int in_block_comment = 0;
+    while (at < len) {
+        size_t end = at;
+        while (end < len && src[end] != '\n') end++;
+        if (line_is_c_include_directive(src, at, end, &in_block_comment)) {
+            if (found) return -1;
+            found = 1;
+            *gcl_len = at;
+            *c_start = end < len ? end + 1 : end;
+        }
+        at = end < len ? end + 1 : len;
+    }
+    return found;
+}
+
+static void source_directory(const char *path, char *out, size_t cap) {
+    snprintf(out, cap, "%s", path ? path : ".");
+    char *slash = path_last_sep(out);
+    if (slash) {
+        if (slash == out) slash[1] = '\0';
+        else *slash = '\0';
+    } else {
+        snprintf(out, cap, ".");
+    }
+}
+
+static int run_gcl_source(const char *path, const char *src, size_t len,
+                          int script_argc, char **script_argv) {
+    char *isolated = malloc(len + 1);
+    if (!isolated) {
+        fputs("Error: out of memory while preparing GCL source.\n", stderr);
+        return 1;
+    }
+    memcpy(isolated, src, len);
+    isolated[len] = '\0';
+    char base_dir[4096];
+    char dir_tmp[4096];
+    source_directory(path, dir_tmp, sizeof(dir_tmp));
+#ifdef _WIN32
+    _fullpath(base_dir, dir_tmp, sizeof(base_dir));
+#else
+    if (realpath(dir_tmp, base_dir) == NULL)
+        snprintf(base_dir, sizeof(base_dir), "%s", dir_tmp);
+#endif
     char shared_file[4096];
 #ifdef _WIN32
     const char *pre_proj = getenv("GCL_PROJECT_DIR");
-    if (!pre_proj || !pre_proj[0])
-        _putenv_s("GCL_PROJECT_DIR", base_dir);
+    if (!pre_proj || !pre_proj[0]) _putenv_s("GCL_PROJECT_DIR", base_dir);
     snprintf(shared_file, sizeof(shared_file), "%s\\gcl_shared.state", base_dir);
     _putenv_s("GCL_SHARED_FILE", shared_file);
 #else
-    const char *pre_proj2 = getenv("GCL_PROJECT_DIR");
-    if (!pre_proj2 || !pre_proj2[0])
-        setenv("GCL_PROJECT_DIR", base_dir, 1);
+    const char *pre_proj = getenv("GCL_PROJECT_DIR");
+    if (!pre_proj || !pre_proj[0]) setenv("GCL_PROJECT_DIR", base_dir, 1);
     snprintf(shared_file, sizeof(shared_file), "%s/gcl_shared.state", base_dir);
     setenv("GCL_SHARED_FILE", shared_file, 1);
 #endif
-    int rc = gcl_simple_run_source(src, strlen(src), path, base_dir,
-                                   script_argc, script_argv);
+    int rc = gcl_simple_run_source(isolated, len, path, base_dir, script_argc, script_argv);
     gcl_shared_cleanup();
-    free(src);
-    return rc == 0 ? 0 : 1;
+    free(isolated);
+    return rc < 0 ? 1 : rc;
 }
+
+static int command_crun(const char *path, int argc, char **argv);
+
+static int run_gcl(const char *path, int script_argc, char **script_argv) {
+    char *src = read_file(path);
+    if (!src) { fprintf(stderr, "Error: cannot read '%s'\n", path); return 1; }
+    size_t src_len = strlen(src), gcl_len = 0, c_start = 0;
+    int has_c_section = find_c_include_section(src, src_len, &gcl_len, &c_start);
+    if (has_c_section < 0) {
+        fprintf(stderr, "Error: '#c_include true' may appear only once.\n");
+        free(src);
+        return 1;
+    }
+    if (has_c_section) {
+        if (c_start >= src_len) {
+            fprintf(stderr, "Error: '#c_include true' is present but the C section is empty.\n");
+            free(src);
+            return 1;
+        }
+#ifdef _WIN32
+        fputs("Legacy C compilation is currently supported on Linux only.\n", stderr);
+        free(src);
+        return 1;
+#else
+        (void)gcl_len;
+        free(src);
+        return command_crun(path, script_argc, script_argv);
+#endif
+    }
+    if (looks_like_c_source(path, src)) {
+#ifdef _WIN32
+        fputs("Legacy C compilation is currently supported on Linux only.\n", stderr);
+        free(src);
+        return 1;
+#else
+        free(src);
+        return command_crun(path, script_argc, script_argv);
+#endif
+    }
+    int rc = run_gcl_source(path, src, src_len, script_argc, script_argv);
+    free(src);
+    return rc;
+}
+
 /* ---------- Run a program built from a gcBundle ---------- */
 #ifndef GCL_SKIP_BUNDLE
 #include "gcbundle.h"
+#include "gcl_build.h"
 
 static int find_bundle_in_dir(const char *dir, char *out, size_t outsz) {
 #ifdef _WIN32
@@ -453,24 +587,26 @@ static int run_bundle_program(const char *bundle_path) {
         fprintf(stderr, "Error: cannot open bundle '%s': %s\n", bundle_path, gcb_last_error());
         return 1;
     }
-    /* Godot PCK logic: the exe extracts the bundle next to itself.
-       Library/Embed.dll, scripts/, assets/ are written to disk — so that
-       #native <Embed> + Embed.Run (Lua/Python) windows can open.
-       Programs/ is NOT in the bundle anyway (only scripts + Library are
-       embedded at build time). */
+    /* Extract the bundle next to the executable for native modules and assets. */
     char base_dir[4096];
     snprintf(base_dir, sizeof(base_dir), "%s", bundle_path);
     char *slash = path_last_sep(base_dir);
-    if (slash) *slash = '\0';
-    if (gcb_extract_all(b, base_dir) != 0) {
-        fprintf(stderr, "Error: could not extract bundle to '%s'\n", base_dir);
-        gcb_close(b);
-        return 1;
-    }
+    if (slash == base_dir
+#ifdef _WIN32
+        || (slash == base_dir + 2 && base_dir[1] == ':')
+#endif
+    ) slash[1] = '\0';
+    else if (slash) *slash = '\0';
+    else snprintf(base_dir, sizeof(base_dir), ".");
     uint32_t sz = 0;
     const void *bundle_src = gcb_read_path(b, "main.gcsf", &sz);
     if (!bundle_src) {
         fprintf(stderr, "Error: main.gcsf not found in bundle '%s'\n", bundle_path);
+        gcb_close(b);
+        return 1;
+    }
+    if (gcb_extract_all(b, base_dir) != 0) {
+        fprintf(stderr, "Error: could not extract bundle to '%s'\n", base_dir);
         gcb_close(b);
         return 1;
     }
@@ -505,131 +641,30 @@ static int run_bundle_program(const char *bundle_path) {
     free(src);
     gcl_shared_cleanup();
     gcb_close(b);
-    return rc == 0 ? 0 : 1;
+    return rc < 0 ? 1 : rc;
 }
 #endif /* GCL_SKIP_BUNDLE */
-
-/* ---------- Dynamic loading of Embed.dll (-luarun / -pyrun) ---------- */
-/* Embed.dll now contains the Lua/Python runtime plus the LuaRaylib/LuaRaygui
-   bindings. gcl.exe is only the GCL language; -luarun/-pyrun are loaded from
-   Embed.dll. */
-
-typedef int (*GclLuaRunFileFn)(const char *path);
-typedef int (*GclPyRunFileFn)(const char *path);
-
-static int embed_library_path(char *out, size_t outsz, const char *name) {
-    char exe_dir[4096] = { 0 };
-    get_exe_dir(exe_dir, sizeof(exe_dir));
-#ifdef _WIN32
-    snprintf(out, outsz, "%s\\Library\\%s", exe_dir, name);
-#else
-    snprintf(out, outsz, "%s/Library/%s", exe_dir, name);
-#endif
-    return 0;
-}
-
-/* ---------- Run a Lua script (-luarun) — from Embed.dll ---------- */
-static int run_lua(const char *path) {
-#ifdef _WIN32
-    char lib[4096];
-    embed_library_path(lib, sizeof(lib), "Embed.dll");
-    HMODULE h = LoadLibraryA(lib);
-    if (!h) h = LoadLibraryA("Embed.dll");
-    if (!h) {
-        fprintf(stderr, "Error: could not load Embed.dll for -luarun\n");
-        return 1;
-    }
-    GclLuaRunFileFn fn = (GclLuaRunFileFn)(void *)GetProcAddress(h, "gcl_lua_run_file");
-    if (!fn) {
-        fprintf(stderr, "Error: gcl_lua_run_file not found in Embed.dll\n");
-        FreeLibrary(h);
-        return 1;
-    }
-    int rc = fn(path);
-    FreeLibrary(h);
-    return rc;
-#else
-    char lib_so[4096];
-    embed_library_path(lib_so, sizeof(lib_so), "Embed.so");
-    void *h = dlopen(lib_so, RTLD_NOW);
-    if (!h) h = dlopen("Embed.so", RTLD_NOW);
-    if (!h) {
-        fprintf(stderr, "Error: could not load Embed.so for -luarun: %s\n", dlerror());
-        return 1;
-    }
-    GclLuaRunFileFn fn = (GclLuaRunFileFn)dlsym(h, "gcl_lua_run_file");
-    if (!fn) {
-        fprintf(stderr, "Error: gcl_lua_run_file not found in Embed.so: %s\n", dlerror());
-        dlclose(h);
-        return 1;
-    }
-    int rc = fn(path);
-    dlclose(h);
-    return rc;
-#endif
-}
-
-/* ---------- Run a Python script (-pyrun) — from Embed.dll ---------- */
-static int run_python(const char *path) {
-#ifdef _WIN32
-    char lib[4096];
-    embed_library_path(lib, sizeof(lib), "Embed.dll");
-    HMODULE h = LoadLibraryA(lib);
-    if (!h) h = LoadLibraryA("Embed.dll");
-    if (!h) {
-        fprintf(stderr, "Error: could not load Embed.dll for -pyrun\n");
-        return 1;
-    }
-    GclPyRunFileFn fn = (GclPyRunFileFn)(void *)GetProcAddress(h, "gcl_py_run_file");
-    if (!fn) {
-        fprintf(stderr, "Error: gcl_py_run_file not found in Embed.dll\n");
-        FreeLibrary(h);
-        return 1;
-    }
-    int rc = fn(path);
-    FreeLibrary(h);
-    return rc;
-#else
-    char lib_so[4096];
-    embed_library_path(lib_so, sizeof(lib_so), "Embed.so");
-    void *h = dlopen(lib_so, RTLD_NOW);
-    if (!h) h = dlopen("Embed.so", RTLD_NOW);
-    if (!h) {
-        fprintf(stderr, "Error: could not load Embed.so for -pyrun: %s\n", dlerror());
-        return 1;
-    }
-    GclPyRunFileFn fn = (GclPyRunFileFn)dlsym(h, "gcl_py_run_file");
-    if (!fn) {
-        fprintf(stderr, "Error: gcl_py_run_file not found in Embed.so: %s\n", dlerror());
-        dlclose(h);
-        return 1;
-    }
-    int rc = fn(path);
-    dlclose(h);
-    return rc;
-#endif
-}
 
 /* ---------- Create a project skeleton (-new) ---------- */
 /* simple_doc.md: gcl -new project_name
    Project_name/
-       assets/         --> also used by raylib (gcl, lua, python must find it automatically)
+       assets/         --> also used by raylib for GCL native modules
            icon.png    --> default gnuchan logo; becomes the built exe's icon
        external/       --> looks for .so, .dll and similar here (#external <file.dll>)
        include/        --> .gcsf   (#include)
        lib/            --> .gclib  (#lib)
        out/            --> project_name, project_name.gcBundle
-       scripts/        --> lua, python files
+       scripts/        --> GCL support files
        main.gcsf
        project.gcdata  --> JSON (schema below, incl. "icon")
 */
 /* GCL_ICON_REL_PATH ("assets/icon.png") now lives in gcl_icon.h so the IDE
    (ide_project.c) and this CLI share the same project-icon location. */
 
-static int new_project(const char *path, int with_lua, int with_luaraylib, int with_python, int with_pyraylib) {
+static int new_project(const char *path, int with_raylib) {
     if (!path || !path[0]) { fprintf(stderr, "Error: project path required\n"); return 1; }
     gcl_ensure_dir(path);
-    const char *dirs[] = { "scripts", "assets", "include", "external", "lib", "out", NULL };
+    const char *dirs[] = { "scripts", "assets", "include", "external", "lib", "out", ".gcl_exports", NULL };
     for (int i = 0; dirs[i]; i++) {
         char buf[4096];
         snprintf(buf, sizeof(buf), "%s/%s", path, dirs[i]);
@@ -657,28 +692,19 @@ static int new_project(const char *path, int with_lua, int with_luaraylib, int w
     }
 
     /* main.gcsf — simple_doc.md: #native <Stdio> + Stdio.printf
-       If Lua/Python is selected, Embed.Run calls; if LuaRaylib/PyRaylib is
-       selected, a Raylib window example; if none is selected, only a print
-       example. */
+       Raylib is optional; the default template opens a window. */
     char main_path[4096];
     snprintf(main_path, sizeof(main_path), "%s/main.gcsf", path);
     FILE *f = fopen(main_path, "wb");
     if (f) {
         fputs("#native <Stdio>\n", f);
-        if (with_lua || with_python) {
-            fputs("#native <Embed>\n", f);
-        }
-        if (with_luaraylib || with_pyraylib) {
+        if (with_raylib) {
             fputs("#native <Raylib>\n", f);
         }
         fputs("\nint main() {\n", f);
         fputs("    Stdio.printf(\"Hello, GCL!\\n\");\n", f);
-        /* Embed windows open FIRST — the Lua/Python raylib windows do not
-           wait for the main window */
-        if (with_lua) fputs("    Embed.Run(type=\"lua\");\n", f);
-        if (with_python) fputs("    Embed.Run(type=\"python\");\n", f);
         /* GCL raylib window: stays open until the user closes it */
-        if (with_luaraylib || with_pyraylib) {
+        if (with_raylib) {
             fputs("    Raylib.InitWindow(800, 600, \"GCL Project\");\n", f);
             fputs("    Raylib.SetTargetFPS(60);\n", f);
             fputs("    while (!Raylib.WindowShouldClose()) {\n", f);
@@ -704,18 +730,10 @@ static int new_project(const char *path, int with_lua, int with_luaraylib, int w
         fprintf(f, "  \"version\": 0.100,\n");
         /* Build-time exe icon (Windows PE resource / Linux .desktop). */
         fprintf(f, "  \"icon\": \"%s\",\n", GCL_ICON_REL_PATH);
-        fprintf(f, "  \"open_lua\": %s,\n", with_lua ? "true" : "false");
-        fprintf(f, "  \"open_lua_raylib\": %s,\n", with_luaraylib ? "true" : "false");
-        fprintf(f, "  \"open_python\": %s,\n", with_python ? "true" : "false");
-        fprintf(f, "  \"open_python_raylib\": %s,\n", with_pyraylib ? "true" : "false");
         fprintf(f, "  \"single_bundle\": false,\n");
-        fprintf(f, "  \"lua_main_file\": \"main.lua\",\n");
-        fprintf(f, "  \"python_main_file\": \"main.py\",\n");
         fprintf(f, "  \"gcl_include_path\": \"include\",\n");
         fprintf(f, "  \"gcl_lib_path\": \"lib\",\n");
         fprintf(f, "  \"gcl_external_path\": \"external\",\n");
-        fprintf(f, "  \"python_import_path\": \"scripts\",\n");
-        fprintf(f, "  \"lua_import_path\": \"scripts\",\n");
         fprintf(f, "  \"raylib_asset_directory_path\": \"assets\",\n");
         fprintf(f, "  \"ecs\": {\n");
         fprintf(f, "    \"schema_version\": 1,\n");
@@ -724,89 +742,23 @@ static int new_project(const char *path, int with_lua, int with_luaraylib, int w
         fprintf(f, "}\n");
         fclose(f);
     }
-    if (with_lua) {
-        char lp[4096];
-        snprintf(lp, sizeof(lp), "%s/scripts/main.lua", path);
-        f = fopen(lp, "wb");
-        if (f) {
-            if (with_luaraylib) {
-                /* Lua 2D example — a real Camera2D table object (same as the IDE) */
-                const char *tpl =
-                    "-- GCL Lua 2D example\n"
-                    "gcl.init()\n"
-                    "\n"
-                    "raylib.InitWindow(800, 600, \"GCL Lua 2D Project\")\n"
-                    "raylib.SetTargetFPS(60)\n"
-                    "\n"
-                    "local camera = raylib.Camera2D()\n"
-                    "camera.offset = { x = 400.0, y = 300.0 }\n"
-                    "camera.target = { x = 0.0, y = 0.0 }\n"
-                    "camera.rotation = 0.0\n"
-                    "camera.zoom = 1.0\n"
-                    "\n"
-                    "while not raylib.WindowShouldClose() do\n"
-                    "    raylib.BeginDrawing()\n"
-                    "    raylib.ClearBackground(raylib.BLACK)\n"
-                    "    raylib.BeginMode2D(camera)\n"
-                    "    raylib.DrawCircle(400, 300, 50, raylib.RED)\n"
-                    "    raylib.DrawText(\"GCL Lua 2D Project\", 20, 20, 20, raylib.WHITE)\n"
-                    "    raylib.EndMode2D()\n"
-                    "    raylib.EndDrawing()\n"
-                    "end\n"
-                    "\n"
-                    "raylib.CloseWindow()\n";
-                fputs(tpl, f);
-            } else {
-                const char *tpl =
-                    "-- GCL Lua example (print)\n"
-                    "print(\"Hello from Lua embedded in GCL!\")\n";
-                fputs(tpl, f);
-            }
-            fclose(f);
-        }
-    }
-    if (with_python) {
-        char pp[4096];
-        snprintf(pp, sizeof(pp), "%s/scripts/main.py", path);
-        f = fopen(pp, "wb");
-        if (f) {
-            if (with_pyraylib) {
-                /* Python 2D example — a real Camera2D dict object (same as the IDE) */
-                const char *tpl =
-                    "# GCL Python 2D example\n"
-                    "import raylib\n"
-                    "import gcl\n"
-                    "\n"
-                    "gcl.init()\n"
-                    "\n"
-                    "raylib.InitWindow(800, 600, \"GCL Python 2D Project\")\n"
-                    "raylib.SetTargetFPS(60)\n"
-                    "\n"
-                    "camera = raylib.Camera2D()\n"
-                    "camera[\"offset\"] = { \"x\": 400.0, \"y\": 300.0 }\n"
-                    "camera[\"target\"] = { \"x\": 0.0, \"y\": 0.0 }\n"
-                    "camera[\"rotation\"] = 0.0\n"
-                    "camera[\"zoom\"] = 1.0\n"
-                    "\n"
-                    "while not raylib.WindowShouldClose():\n"
-                    "    raylib.BeginDrawing()\n"
-                    "    raylib.ClearBackground(raylib.BLACK)\n"
-                    "    raylib.BeginMode2D(camera)\n"
-                    "    raylib.DrawCircle(400, 300, 50, raylib.RED)\n"
-                    "    raylib.DrawText(\"GCL Python 2D Project\", 20, 20, 20, raylib.WHITE)\n"
-                    "    raylib.EndMode2D()\n"
-                    "    raylib.EndDrawing()\n"
-                    "\n"
-                    "raylib.CloseWindow()\n";
-                fputs(tpl, f);
-            } else {
-                const char *tpl =
-                    "# GCL Python example (print)\n"
-                    "print(\"Hello from Python embedded in GCL!\")\n";
-                fputs(tpl, f);
-            }
-            fclose(f);
-        }
+
+    char export_presets_path[4096];
+    snprintf(export_presets_path, sizeof(export_presets_path),
+             "%s/export_presets.cfg", path);
+    f = fopen(export_presets_path, "wb");
+    if (f) {
+        fputs("; Build each listed template with a matching CMake target toolchain.\n", f);
+        fputs("[preset.linux-x86_64]\n", f);
+        fputs("platform=linux\narchitecture=x86_64\ntemplate=linux-x86_64\n", f);
+        fputs("output=.gcl_exports/linux-x86_64\n\n", f);
+        fputs("[preset.windows-x86_64]\n", f);
+        fputs("platform=windows\narchitecture=x86_64\ntemplate=windows-x86_64\n", f);
+        fputs("output=.gcl_exports/windows-x86_64\n\n", f);
+        fputs("[preset.browser-wasm32]\n", f);
+        fputs("platform=browser\narchitecture=wasm32\ntemplate=browser-wasm32\n", f);
+        fputs("output=.gcl_exports/browser-wasm32\n", f);
+        fclose(f);
     }
     printf("Project created: %s\n", path);
     return 0;
@@ -965,120 +917,6 @@ static int build_project(const char *gcdata, const char *out_dir_arg) {
 }
 #endif /* GCL_SKIP_BUNDLE (build_project) */
 
-/* ---------- Python package manager (-pypip) ---------- */
-/* gcl -pypip install . | library_name | -e path
-   gcl -pypip remove library_name
-   Delegates to the system's pip (python -m pip), so a GCL project can install
-   the Python libraries its scripts import without leaving the gcl CLI. */
-static int pypip(int argc, char **argv) {
-    if (argc < 0 || (argc > 0 && !argv) ||
-        (size_t)argc > SIZE_MAX / sizeof(char *) - 4) {
-        fprintf(stderr, "Invalid pip arguments\n");
-        return 2;
-    }
-
-    char **pip_argv = calloc((size_t)argc + 4, sizeof(*pip_argv));
-    if (!pip_argv) {
-        perror("calloc");
-        return 1;
-    }
-#ifdef _WIN32
-    pip_argv[0] = "python";
-#else
-    pip_argv[0] = "python3";
-#endif
-    pip_argv[1] = "-m";
-    pip_argv[2] = "pip";
-    for (int i = 0; i < argc; ++i) {
-        if (!argv[i]) {
-            fprintf(stderr, "Invalid pip argument\n");
-            free(pip_argv);
-            return 2;
-        }
-        pip_argv[i + 3] = i == 0 && strcmp(argv[i], "remove") == 0
-            ? "uninstall" : argv[i];
-    }
-
-    printf("> %s -m pip (arguments passed directly)\n", pip_argv[0]);
-    fflush(stdout);
-#ifdef _WIN32
-    intptr_t status = _spawnvp(_P_WAIT, pip_argv[0], (const char *const *)pip_argv);
-    if (status == -1) {
-        perror("_spawnvp");
-        status = 1;
-    }
-    free(pip_argv);
-    return (int)status;
-#else
-    pid_t pid = fork();
-    if (pid < 0) {
-        perror("fork");
-        free(pip_argv);
-        return 1;
-    }
-    if (pid == 0) {
-        execvp(pip_argv[0], pip_argv);
-        perror(pip_argv[0]);
-        _exit(127);
-    }
-    int status = 0;
-    while (waitpid(pid, &status, 0) < 0) {
-        if (errno != EINTR) {
-            perror("waitpid");
-            free(pip_argv);
-            return 1;
-        }
-    }
-    free(pip_argv);
-    return WIFEXITED(status) ? WEXITSTATUS(status) : 1;
-#endif
-}
-
-/* ---------- Python HTTP host (-pyhost) ---------- */
-static int pyhost(const char *port_str) {
-    char *end = NULL;
-    long parsed_port = port_str ? strtol(port_str, &end, 10) : 0;
-    if (!port_str || end == port_str || *end != '\0' ||
-        parsed_port <= 0 || parsed_port > 65535) {
-        fprintf(stderr, "Error: invalid port '%s'\n", port_str ? port_str : "");
-        return 1;
-    }
-    int port = (int)parsed_port;
-    char cmd[1024];
-#ifdef _WIN32
-    snprintf(cmd, sizeof(cmd), "python -m http.server %d --bind 127.0.0.1", port);
-    printf("Serving HTTP on http://localhost:%d\n", port);
-    printf("Press Ctrl+C to stop.\n");
-    fflush(stdout);
-    return system(cmd);
-#else
-    char port_arg[16];
-    snprintf(port_arg, sizeof(port_arg), "%d", port);
-    printf("Serving HTTP on http://localhost:%d\n", port);
-    printf("Press Ctrl+C to stop.\n");
-    fflush(stdout);
-    pid_t pid = fork();
-    if (pid < 0) {
-        perror("fork");
-        return 1;
-    }
-    if (pid == 0) {
-        execlp("python3", "python3", "-m", "http.server", port_arg,
-               "--bind", "127.0.0.1", (char *)NULL);
-        perror("python3");
-        _exit(127);
-    }
-    int status;
-    while (waitpid(pid, &status, 0) < 0) {
-        if (errno != EINTR) {
-            perror("waitpid");
-            return 1;
-        }
-    }
-    return WIFEXITED(status) ? WEXITSTATUS(status) : 1;
-#endif
-}
-
 static const char *program_basename(const char *path) {
     const char *base = path ? path : "";
     for (const char *p = base; *p; ++p) {
@@ -1087,23 +925,347 @@ static const char *program_basename(const char *path) {
     return base;
 }
 
+static int load_c_section(const char *path, char **owned_source,
+                          const char **c_source, size_t *c_length,
+                          size_t *gcl_length, unsigned *c_line,
+                          char *dir, size_t dir_size) {
+    char *src = read_file(path);
+    if (!src) { fprintf(stderr, "Error: cannot read '%s'\n", path); return -1; }
+    size_t len = strlen(src), gcl_len = 0, c_start = 0;
+    int marked = find_c_include_section(src, len, &gcl_len, &c_start);
+    if (marked < 0) {
+        fprintf(stderr, "Error: '#c_include true' may appear only once.\n");
+        free(src);
+        return -1;
+    }
+    if (!marked) {
+        if (!looks_like_c_source(path, src)) {
+            fprintf(stderr, "Error: '%s' does not contain a detected C program.\n", path);
+            free(src);
+            return 0;
+        }
+        c_start = 0;
+        c_length[0] = len;
+        if (gcl_length) *gcl_length = 0;
+        if (c_line) *c_line = 1;
+    } else {
+        if (c_start >= len) {
+            fprintf(stderr, "Error: '#c_include true' is present but the C section is empty.\n");
+            free(src);
+            return -1;
+        }
+        c_length[0] = len - c_start;
+        if (gcl_length) *gcl_length = gcl_len;
+        if (c_line) {
+            unsigned line = 1;
+            for (size_t i = 0; i < c_start; ++i)
+                if (src[i] == '\n') line++;
+            *c_line = line;
+        }
+    }
+    source_directory(path, dir, dir_size);
+    *owned_source = src;
+    *c_source = src + c_start;
+    return 1;
+}
+
+typedef struct {
+    const char *include_root;
+    size_t sources;
+    size_t failures;
+} GclCTestTree;
+
+static int is_generated_directory(const char *name) {
+    static const char *skip[] = {
+        ".git", "_temp", "build", "out", "dist", "target", "node_modules"
+    };
+    for (size_t i = 0; i < sizeof(skip) / sizeof(skip[0]); ++i)
+        if (strcmp(name, skip[i]) == 0) return 1;
+    return 0;
+}
+
+static void check_c_tree_file(const char *path, GclCTestTree *tree) {
+    const char *ext = strrchr(path, '.');
+    int is_gcsf = ext && strcmp(ext, ".gcsf") == 0;
+    char *src = read_file(path);
+    if (!src) {
+        fprintf(stderr, "Legacy: cannot read '%s'\n", path);
+        tree->failures++;
+        return;
+    }
+    size_t len = strlen(src), gcl_len = 0, c_start = 0;
+    const char *c_src = src;
+    size_t c_len = len;
+    unsigned first_line = 1;
+    if (is_gcsf) {
+        int marked = find_c_include_section(src, len, &gcl_len, &c_start);
+        if (marked < 0) {
+            fprintf(stderr, "Error: '#c_include true' may appear only once in '%s'.\n", path);
+            tree->failures++;
+            free(src);
+            return;
+        }
+        if (!marked && !looks_like_c_source(path, src)) {
+            free(src);
+            return;
+        }
+        if (marked) {
+            if (c_start >= len) {
+                fprintf(stderr, "Error: C section is empty in '%s'.\n", path);
+                tree->failures++;
+                free(src);
+                return;
+            }
+            c_src = src + c_start;
+            c_len = len - c_start;
+            for (size_t i = 0; i < c_start; ++i)
+                if (src[i] == '\n') first_line++;
+        }
+    }
+    tree->sources++;
+    printf("Legacy: checking %s\n", path);
+    if (gcl_legacy_check_source(path, tree->include_root, c_src, c_len, first_line) != 0)
+        tree->failures++;
+    free(src);
+}
+
+static void scan_c_tree(const char *path, GclCTestTree *tree, unsigned depth) {
+    if (depth > 64) {
+        fprintf(stderr, "Legacy: directory depth limit reached at '%s'.\n", path);
+        tree->failures++;
+        return;
+    }
+    struct stat st;
+    if (lstat(path, &st) != 0) {
+        fprintf(stderr, "Legacy: cannot inspect '%s': %s\n", path, strerror(errno));
+        tree->failures++;
+        return;
+    }
+    if (S_ISREG(st.st_mode)) {
+        const char *ext = strrchr(path, '.');
+        if (ext && (strcmp(ext, ".c") == 0 || strcmp(ext, ".h") == 0 ||
+                    strcmp(ext, ".gcsf") == 0))
+            check_c_tree_file(path, tree);
+        return;
+    }
+    if (!S_ISDIR(st.st_mode)) return;
+
+    DIR *dir = opendir(path);
+    if (!dir) {
+        fprintf(stderr, "Legacy: cannot read directory '%s': %s\n", path, strerror(errno));
+        tree->failures++;
+        return;
+    }
+    struct dirent *entry;
+    while ((entry = readdir(dir)) != NULL) {
+        if (strcmp(entry->d_name, ".") == 0 || strcmp(entry->d_name, "..") == 0 ||
+            is_generated_directory(entry->d_name)) continue;
+        char child[4096];
+        int n = snprintf(child, sizeof(child), "%s/%s", path, entry->d_name);
+        if (n < 0 || (size_t)n >= sizeof(child)) {
+            fprintf(stderr, "Legacy: path is too long under '%s'.\n", path);
+            tree->failures++;
+            continue;
+        }
+        scan_c_tree(child, tree, depth + 1);
+    }
+    closedir(dir);
+}
+
+static int command_test_tree(const char *path) {
+    GclCTestTree tree = {path, 0, 0};
+    scan_c_tree(path, &tree, 0);
+    if (tree.sources == 0) {
+        fprintf(stderr, "Legacy: no C source or C-containing .gcsf files found under '%s'.\n", path);
+        return 1;
+    }
+    printf("Legacy project diagnostics: %zu source file(s), %zu with findings.\n",
+           tree.sources, tree.failures);
+    return tree.failures ? 1 : 0;
+}
+
+static int command_test(const char *path) {
+    struct stat st;
+    if (stat(path, &st) == 0 && S_ISDIR(st.st_mode)) return command_test_tree(path);
+    char *src = NULL;
+    const char *c_src = NULL;
+    size_t c_len = 0;
+    size_t gcl_len = 0;
+    unsigned c_line = 1;
+    char dir[4096];
+    int has_c = load_c_section(path, &src, &c_src, &c_len, &gcl_len, &c_line,
+                               dir, sizeof(dir));
+    if (has_c < 0) return 1;
+    if (has_c == 0) return run_gcl(path, 0, NULL);
+#ifdef _WIN32
+    fputs("Legacy C compilation is currently supported on Linux only.\n", stderr);
+    free(src);
+    return 1;
+#else
+    int result = gcl_legacy_check_source(path, dir, c_src, c_len, c_line);
+    int native_result = gcl_len > 0 ? run_gcl_source(path, src, gcl_len, 0, NULL) : 0;
+    if (result == 0 && native_result != 0) result = native_result;
+    free(src);
+    return result;
+#endif
+}
+
+static int command_crun(const char *path, int argc, char **argv) {
+    char *src = NULL;
+    const char *c_src = NULL;
+    size_t c_len = 0;
+    size_t gcl_len = 0;
+    unsigned c_line = 1;
+    char dir[4096];
+    int has_c = load_c_section(path, &src, &c_src, &c_len, &gcl_len, &c_line,
+                               dir, sizeof(dir));
+    if (has_c <= 0) return 1;
+#ifdef _WIN32
+    fputs("Legacy C compilation is currently supported on Linux only.\n", stderr);
+    free(src);
+    return 1;
+#else
+    int result = gcl_legacy_check_source(path, dir, c_src, c_len, c_line);
+    int native_result = gcl_len > 0 ? run_gcl_source(path, src, gcl_len, argc, argv) : 0;
+    if (result == 0 && native_result != 0) result = native_result;
+    int runtime_result = gcl_legacy_crun_source(path, dir, c_src, c_len, c_line,
+                                                argc, argv);
+    if (result == 0 && runtime_result != 0) result = runtime_result;
+    free(src);
+    return result;
+#endif
+}
+
+static int default_build_name(const char *source, char *out, size_t cap) {
+    const char *base = program_basename(source);
+    size_t len = strlen(base);
+    const char *ext = strrchr(base, '.');
+    if (ext) len = (size_t)(ext - base);
+    if (len == 0 || len + 7 >= cap) return 0;
+    memcpy(out, "build/", 6);
+    memcpy(out + 6, base, len);
+    out[6 + len] = '\0';
+    return 1;
+}
+
+static int command_cbuild(const char *path, const char *output) {
+    char *src = NULL;
+    const char *c_src = NULL;
+    size_t c_len = 0;
+    size_t gcl_len = 0;
+    unsigned c_line = 1;
+    char dir[4096];
+    int has_c = load_c_section(path, &src, &c_src, &c_len, &gcl_len, &c_line,
+                               dir, sizeof(dir));
+    if (has_c <= 0) return 1;
+#ifdef _WIN32
+    fputs("Legacy C compilation is currently supported on Linux only.\n", stderr);
+    free(src);
+    return 1;
+#else
+    char default_output[4096];
+    if (!output) {
+        if (!default_build_name(path, default_output, sizeof(default_output))) {
+            fputs("Error: could not derive program name from source path.\n", stderr);
+            free(src);
+            return 1;
+        }
+        (void)mkdir("build", 0755);
+        output = default_output;
+    }
+    int result = gcl_legacy_check_source(path, dir, c_src, c_len, c_line);
+    int native_result = gcl_len > 0 ? run_gcl_source(path, src, gcl_len, 0, NULL) : 0;
+    if (result == 0 && native_result != 0) result = native_result;
+    int build_result = gcl_legacy_build_source(path, dir, c_src, c_len, c_line, output);
+    if (result == 0 && build_result != 0) result = build_result;
+    free(src);
+    return result;
+#endif
+}
+
+static void command_usage_error(const char *command, const char *detail,
+                                const char *syntax);
+
 /* ---------- Usage ---------- */
-static void usage(void) {
-    fprintf(stderr,
-        "usage:\n"
-        "  gcl -ide [file]\n"
-        "  gcl -debug -run file.gcsf\n"
-        "  gcl -luarun file.lua\n"
-        "  gcl -pyrun file.py\n"
-        "  run file.gcsf [args...]\n"
-        "  luarun file.lua\n"
-        "  pyrun file.py\n"
-        "  gcl -engine project.gcdata [engine options]\n"
-        "  gcl -build project.gcdata [-o dir]   (default: <project>/out)\n"
-        "  gcl -new path [--lua] [--luaraylib] [--python] [--pyraylib]\n"
-        "  gcl -pyhost <port>\n"
-        "  gcl -pypip install . | library_name\n"
-        "  gcl -pypip remove library_name\n");
+static void usage(FILE *out) {
+    fputs(
+        "GCL command help\n"
+        "Usage: gcl <command> [arguments]\n"
+        "Help:  gcl -help | --help | -h\n"
+        "\n"
+        "Run GCL programs\n"
+        "  -run <file.gcsf> [args...]       Run a GCL script\n"
+        "  -debug -run <file.gcsf> [args...] Run with GCL debug diagnostics\n"
+        "  -ide [file]                      Open the IDE, optionally with a file\n"
+        "  run <file.gcsf> [args...]        Installed script runner alias\n"
+        "\n"
+        "C development\n"
+        "  -test, -ctest, -legacy [file|directory] Analyze C files and hybrid GCL sections\n"
+        "  -crun [file] [args...]           Analyze, sanitizer-build, then run C\n"
+        "  -cbuild [file] [name|-o path]    Analyze, then build C (default: build/<name>)\n"
+        "\n"
+        "Project commands\n"
+        "  -export <project> --preset name [options] Export with a platform template\n"
+        "  -build <project.gcdata> [-o dir] Build using the current runtime\n"
+        "  -new <path> [project options]    Create a project\n"
+        "\n"
+        "Export options\n"
+        "  --templates <dir>                Directory containing platform templates\n"
+        "  -o <dir>                         Export output directory\n"
+        "  --list-presets                   List presets from the project\n"
+        "\n"
+        "Use a command-specific usage line after an error for its required arguments.\n",
+        out);
+}
+
+static void command_usage_error(const char *command, const char *detail,
+                                const char *syntax) {
+    fprintf(stderr, "Error: %s\nUsage: gcl %s\nRun 'gcl -help' for all commands.\n",
+            detail, syntax ? syntax : command);
+}
+
+static int option_token(const char *value) {
+    return value && value[0] == '-' && value[1] != '\0';
+}
+
+static size_t command_edit_distance(const char *a, const char *b) {
+    size_t a_len = strlen(a), b_len = strlen(b);
+    if (a_len > 63 || b_len > 63) return 64;
+    size_t distance[64][64];
+    for (size_t i = 0; i <= a_len; ++i) distance[i][0] = i;
+    for (size_t j = 0; j <= b_len; ++j) distance[0][j] = j;
+    for (size_t i = 1; i <= a_len; ++i) {
+        for (size_t j = 1; j <= b_len; ++j) {
+            size_t insertion = distance[i][j - 1] + 1;
+            size_t deletion = distance[i - 1][j] + 1;
+            size_t substitution = distance[i - 1][j - 1] + (a[i - 1] != b[j - 1]);
+            size_t best = insertion < deletion ? insertion : deletion;
+            if (substitution < best) best = substitution;
+            if (i > 1 && j > 1 && a[i - 1] == b[j - 2] && a[i - 2] == b[j - 1]) {
+                size_t transposition = distance[i - 2][j - 2] + 1;
+                if (transposition < best) best = transposition;
+            }
+            distance[i][j] = best;
+        }
+    }
+    return distance[a_len][b_len];
+}
+
+static void unknown_command_error(const char *command) {
+    static const char *known[] = {
+        "-help", "--help", "-h", "-ide", "-run", "-debug", "-test", "-ctest",
+        "-crun", "-cbuild", "-build", "-new"
+    };
+    const char *suggestion = NULL;
+    size_t best = 64;
+    for (size_t i = 0; i < sizeof(known) / sizeof(known[0]); ++i) {
+        size_t distance = command_edit_distance(command, known[i]);
+        if (distance < best) { best = distance; suggestion = known[i]; }
+    }
+    fprintf(stderr, "Error: unknown command '%s'.\n", command);
+    if (suggestion && best <= 2)
+        fprintf(stderr, "Did you mean 'gcl %s'?\n", suggestion);
+    fputs("Run 'gcl -help' to see commands grouped by purpose.\n", stderr);
 }
 
 int main(int argc, char **argv) {
@@ -1114,39 +1276,12 @@ int main(int argc, char **argv) {
     /* Make console output UTF-8 — so non-ASCII characters display correctly */
     SetConsoleOutputCP(CP_UTF8);
     SetConsoleCP(CP_UTF8);
-#endif
-
-    /* Linux: to find the Python embed library at runtime, add the
-       Embeded/Python_Runtime directory from the build output to LD_LIBRARY_PATH.
-       Embed.so, gcl.so, etc. carry a DT_NEEDED dependency on
-       libpython3.14.so.1.0; without this directory dlopen fails and the
-       "unknown module 'Embed'" error occurs.
-       NOTE: setenv has no effect after the dynamic linker has started — so we
-       preload libpython manually with dlopen(RTLD_GLOBAL). That way the
-       dependency is already resolved in memory when Embed.so and gcl.so open. */
-#ifdef __linux__
+    /* Native modules may depend on other DLLs in the same Library directory. */
     {
-        char exe_dir[4096] = { 0 };
+        char exe_dir[4096] = { 0 }, library_dir[4096];
         get_exe_dir(exe_dir, sizeof(exe_dir));
-        const char *ld = getenv("LD_LIBRARY_PATH");
-        char new_ld[8192];
-        snprintf(new_ld, sizeof(new_ld), "%s/Library/Embeded/Python_Runtime%s%s",
-                 exe_dir, ld ? ":" : "", ld ? ld : "");
-        setenv("LD_LIBRARY_PATH", new_ld, 1);
-        /* preload libpython manually */
-        char py_lib[4096];
-        snprintf(py_lib, sizeof(py_lib), "%s/Library/Embeded/Python_Runtime/libpython3.14.so.1.0", exe_dir);
-        if (access(py_lib, 0) == 0) {
-            void *ph = dlopen(py_lib, RTLD_NOW | RTLD_GLOBAL);
-            if (!ph) {
-                snprintf(py_lib, sizeof(py_lib), "%s/Library/Embeded/Python_Runtime/libpython3.14.so", exe_dir);
-                if (access(py_lib, 0) == 0) dlopen(py_lib, RTLD_NOW | RTLD_GLOBAL);
-                else {
-                    snprintf(py_lib, sizeof(py_lib), "%s/Library/Embeded/Python_Runtime/libpython3.so", exe_dir);
-                    if (access(py_lib, 0) == 0) dlopen(py_lib, RTLD_NOW | RTLD_GLOBAL);
-                }
-            }
-        }
+        int n = snprintf(library_dir, sizeof(library_dir), "%s\\Library", exe_dir);
+        if (n > 0 && (size_t)n < sizeof(library_dir)) SetDllDirectoryA(library_dir);
     }
 #endif
 
@@ -1158,19 +1293,19 @@ int main(int argc, char **argv) {
         }
         return run_gcl(argv[1], argc - 2, argv + 2);
     }
-    if (strcmp(program, "luarun") == 0) {
-        if (argc < 2) {
-            fprintf(stderr, "usage: luarun file.lua\n");
+
+
+
+    if (argc >= 2 && (strcmp(argv[1], "-help") == 0 ||
+                      strcmp(argv[1], "--help") == 0 ||
+                      strcmp(argv[1], "-h") == 0)) {
+        if (argc > 2) {
+            command_usage_error(argv[1], "help does not take arguments.",
+                                "-help | --help");
             return 2;
         }
-        return run_lua(argv[1]);
-    }
-    if (strcmp(program, "pyrun") == 0) {
-        if (argc < 2) {
-            fprintf(stderr, "usage: pyrun file.py\n");
-            return 2;
-        }
-        return run_python(argv[1]);
+        usage(stdout);
+        return 0;
     }
 
     if (argc < 2) {
@@ -1190,71 +1325,313 @@ int main(int argc, char **argv) {
     }
 
     if (strcmp(argv[1], "-ide") == 0) {
-        return run_ide(argc > 2 ? argv[2] : NULL);
-    }
-    if (strcmp(argv[1], "-engine") == 0) {
-        if (argc < 3) {
-            fprintf(stderr,
-                    "usage: gcl -engine <project.gcdata> [engine options]\n");
+        if (argc > 3) {
+            command_usage_error("-ide", "too many arguments for -ide.", "-ide [file]");
             return 2;
         }
-        return run_engine(argc - 2, argv + 2);
+        if (argc == 3 && option_token(argv[2])) {
+            command_usage_error("-ide", "expected a file path, not an option.", "-ide [file]");
+            return 2;
+        }
+        return run_ide(argc > 2 ? argv[2] : NULL);
     }
-    if (strcmp(argv[1], "-run") == 0 && argc >= 3) {
+    if (strcmp(argv[1], "-run") == 0) {
+        if (argc < 3) {
+            command_usage_error("-run", "missing GCL source file.", "-run <file.gcsf> [args...]");
+            return 2;
+        }
+        if (option_token(argv[2])) {
+            command_usage_error("-run", "expected a source file before script arguments.",
+                                "-run <file.gcsf> [args...]");
+            return 2;
+        }
         /* GCL script arguments: gcl -run file.gcsf a1 a2 → argc/argv a1,a2 */
         return run_gcl(argv[2], argc - 3, argv + 3);
     }
-    if (strcmp(argv[1], "-debug") == 0 && argc >= 4 && strcmp(argv[2], "-run") == 0) {
+    if (strcmp(argv[1], "-debug") == 0) {
+        if (argc < 4 || strcmp(argv[2], "-run") != 0) {
+            command_usage_error("-debug", "expected '-debug -run <file.gcsf>'.",
+                                "-debug -run <file.gcsf> [args...]");
+            return 2;
+        }
+        if (option_token(argv[3])) {
+            command_usage_error("-debug", "expected a GCL source file after '-debug -run'.",
+                                "-debug -run <file.gcsf> [args...]");
+            return 2;
+        }
         gcl_debug = 1;
         return run_gcl(argv[3], argc - 4, argv + 4);
     }
-    if (strcmp(argv[1], "-luarun") == 0 && argc >= 3) {
-        return run_lua(argv[2]);
+    if (strcmp(argv[1], "-test") == 0 || strcmp(argv[1], "-ctest") == 0 ||
+        strcmp(argv[1], "-legacy") == 0) {
+        if (argc > 3) {
+            command_usage_error(argv[1], "too many arguments for C preflight.",
+                                "-test|-ctest [file|directory]");
+            return 2;
+        }
+        if (argc == 3 && option_token(argv[2])) {
+            command_usage_error(argv[1], "expected a source file or directory, not an option.",
+                                "-test|-ctest [file|directory]");
+            return 2;
+        }
+        return command_test(argc > 2 ? argv[2] : "main.gcsf");
     }
-    if (strcmp(argv[1], "-pyrun") == 0 && argc >= 3) {
-        return run_python(argv[2]);
+    if (strcmp(argv[1], "-crun") == 0) {
+        int arg_start = 2;
+        const char *source = "main.gcsf";
+        if (argc > 2 && has_c_source_suffix(argv[2])) {
+            source = argv[2];
+            arg_start = 3;
+        }
+        return command_crun(source, argc - arg_start, argv + arg_start);
     }
+    if (strcmp(argv[1], "-cbuild") == 0) {
+        const char *source = "main.gcsf";
+        const char *output = NULL;
+        int have_source = 0;
+        int have_output = 0;
+        for (int i = 2; i < argc; ++i) {
+            if (strcmp(argv[i], "-o") == 0) {
+                if (have_output) {
+                    command_usage_error("-cbuild", "output path was supplied more than once.",
+                                        "-cbuild [file] [name|-o path]");
+                    return 2;
+                }
+                if (i + 1 >= argc) {
+                    command_usage_error("-cbuild", "'-o' requires an output path.",
+                                        "-cbuild [file] [name|-o path]");
+                    return 2;
+                }
+                output = argv[++i];
+                have_output = 1;
+            } else if (has_c_source_suffix(argv[i])) {
+                if (have_source) {
+                    command_usage_error("-cbuild", "only one C source file is accepted.",
+                                        "-cbuild [file] [name|-o path]");
+                    return 2;
+                }
+                source = argv[i];
+                have_source = 1;
+            } else if (option_token(argv[i])) {
+                char detail[256];
+                snprintf(detail, sizeof(detail), "unknown -cbuild option '%s'.", argv[i]);
+                command_usage_error("-cbuild", detail,
+                                    "-cbuild [file] [name|-o path]");
+                return 2;
+            } else if (!have_output) {
+                output = argv[i];
+                have_output = 1;
+            } else {
+                command_usage_error("-cbuild", "unexpected extra argument.",
+                                    "-cbuild [file] [name|-o path]");
+                return 2;
+            }
+        }
+        return command_cbuild(source, output);
+    }
+
+
 #ifndef GCL_SKIP_BUNDLE
-    if (strcmp(argv[1], "-build") == 0 && argc >= 3) {
-        const char *out = NULL;
-        for (int i = 3; i < argc - 1; i++) {
-            if (strcmp(argv[i], "-o") == 0) { out = argv[i + 1]; break; }
+    if (strcmp(argv[1], "-export") == 0) {
+        if (argc < 4 || option_token(argv[2])) {
+            command_usage_error("-export", "expected a project path and export preset.",
+                                "-export <project.gcdata|directory> --preset <name> [--templates <dir>] [-o <dir>]");
+            return 2;
+        }
+        char project_dir[4096];
+        if (path_is_dir(argv[2])) {
+            snprintf(project_dir, sizeof(project_dir), "%s", argv[2]);
+        } else {
+            snprintf(project_dir, sizeof(project_dir), "%s", argv[2]);
+            char *project_sep = path_last_sep(project_dir);
+            if (project_sep) {
+#ifdef _WIN32
+                if (project_sep == project_dir ||
+                    (project_sep == project_dir + 2 && project_dir[1] == ':'))
+                    project_sep[1] = '\0';
+                else
+                    *project_sep = '\0';
+#else
+                if (project_sep == project_dir) project_sep[1] = '\0';
+                else *project_sep = '\0';
+#endif
+            } else {
+                snprintf(project_dir, sizeof(project_dir), ".");
+            }
+        }
+
+        const char *preset_name = NULL;
+        const char *templates_dir = NULL;
+        const char *output_dir = NULL;
+        int list_presets = 0;
+        for (int i = 3; i < argc; i++) {
+            if (strcmp(argv[i], "--preset") == 0 && i + 1 < argc && !preset_name) {
+                preset_name = argv[++i];
+            } else if (strcmp(argv[i], "--templates") == 0 && i + 1 < argc && !templates_dir) {
+                templates_dir = argv[++i];
+            } else if (strcmp(argv[i], "-o") == 0 && i + 1 < argc && !output_dir) {
+                output_dir = argv[++i];
+            } else if (strcmp(argv[i], "--list-presets") == 0 && !list_presets) {
+                list_presets = 1;
+            } else {
+                command_usage_error("-export", "invalid or repeated export option.",
+                                    "-export <project.gcdata|directory> --preset <name> [--templates <dir>] [-o <dir>]");
+                return 2;
+            }
+        }
+        if (list_presets) {
+            if (preset_name || output_dir || templates_dir) {
+                command_usage_error("-export", "--list-presets cannot be combined with export options.",
+                                    "-export <project.gcdata|directory> --list-presets");
+                return 2;
+            }
+            GclExportPreset presets[64];
+            char preset_error[512];
+            int preset_count = gcl_export_presets_load(
+                project_dir, presets, 64, preset_error, sizeof(preset_error));
+            if (preset_count < 0) {
+                fprintf(stderr, "Error: %s\n", preset_error);
+                return 1;
+            }
+            for (int i = 0; i < preset_count; i++)
+                printf("%s  (%s, %s; template %s)\n", presets[i].name,
+                       presets[i].platform, presets[i].architecture,
+                       presets[i].template_name);
+            return 0;
+        }
+        if (!preset_name) {
+            command_usage_error("-export", "missing --preset name.",
+                                "-export <project.gcdata|directory> --preset <name> [--templates <dir>] [-o <dir>]");
+            return 2;
+        }
+        char default_templates[4096];
+        if (!templates_dir) {
+            const char *templates_env = getenv("GCL_EXPORT_TEMPLATES_DIR");
+            if (templates_env && templates_env[0]) {
+                templates_dir = templates_env;
+            } else {
+                get_exe_dir(default_templates, sizeof(default_templates));
+#ifdef _WIN32
+                strncat(default_templates, "\\templates",
+                        sizeof(default_templates) - strlen(default_templates) - 1);
+#else
+                strncat(default_templates, "/templates",
+                        sizeof(default_templates) - strlen(default_templates) - 1);
+#endif
+                templates_dir = default_templates;
+            }
+        }
+        GclExportRequest request;
+        request.project_dir = project_dir;
+        request.preset_name = preset_name;
+        request.templates_dir = templates_dir;
+        request.output_dir = output_dir;
+        char export_error[512];
+        if (gcl_export_project(&request, export_error, sizeof(export_error)) != 0) {
+            fprintf(stderr, "Error: %s\n", export_error);
+            return 1;
+        }
+        return 0;
+    }
+#endif
+
+#ifndef GCL_SKIP_BUNDLE
+    if (strcmp(argv[1], "-build") == 0) {
+        if (argc < 3) {
+            command_usage_error("-build", "missing project file.",
+                                "-build <project.gcdata> [-o output_dir]");
+            return 2;
+        }
+        if (option_token(argv[2])) {
+            command_usage_error("-build", "expected a project file before build options.",
+                                "-build <project.gcdata> [-o output_dir]");
+            return 2;
+        }
+        const char *out = NULL, *preset = NULL, *templates = NULL;
+        int list_presets = 0;
+        for (int i = 3; i < argc; ++i) {
+            if (strcmp(argv[i], "-o") == 0 && i + 1 < argc && !out) out = argv[++i];
+            else if (strcmp(argv[i], "--preset") == 0 && i + 1 < argc && !preset) preset = argv[++i];
+            else if (strcmp(argv[i], "--templates") == 0 && i + 1 < argc && !templates) templates = argv[++i];
+            else if (strcmp(argv[i], "--list-presets") == 0 && !list_presets) list_presets = 1;
+            else {
+                command_usage_error("-build", "invalid or repeated build option.",
+                                    "-build <project.gcdata|directory> [--preset <name>] [--templates <dir>] [-o <dir>] [--list-presets]");
+                return 2;
+            }
+        }
+        if (preset || templates || list_presets) {
+            char project_dir[4096];
+            snprintf(project_dir, sizeof(project_dir), "%s", argv[2]);
+            if (!path_is_dir(project_dir)) {
+                char *sep = path_last_sep(project_dir);
+                if (sep) { if (sep == project_dir) sep[1] = '\0'; else *sep = '\0'; }
+                else snprintf(project_dir, sizeof(project_dir), ".");
+            }
+            if (list_presets) {
+                if (preset || templates || out) {
+                    command_usage_error("-build", "--list-presets cannot be combined with build options.", "-build <project> --list-presets");
+                    return 2;
+                }
+                GclExportPreset presets[64]; char err[512];
+                int count = gcl_export_presets_load(project_dir, presets, 64, err, sizeof(err));
+                if (count < 0) { fprintf(stderr, "Error: %s\n", err); return 1; }
+                for (int i = 0; i < count; i++) printf("%s (%s, %s)\n", presets[i].name, presets[i].platform, presets[i].architecture);
+                return 0;
+            }
+            if (!preset) {
+                command_usage_error("-build", "missing --preset name.", "-build <project> --preset <name> [--templates <dir>] [-o <dir>]");
+                return 2;
+            }
+            char default_templates[4096];
+            if (!templates) {
+                const char *env = getenv("GCL_EXPORT_TEMPLATES_DIR");
+                if (env && env[0]) templates = env;
+                else {
+                    get_exe_dir(default_templates, sizeof(default_templates));
+#ifdef _WIN32
+                    strncat(default_templates, "\\templates", sizeof(default_templates) - strlen(default_templates) - 1);
+#else
+                    strncat(default_templates, "/templates", sizeof(default_templates) - strlen(default_templates) - 1);
+#endif
+                    templates = default_templates;
+                }
+            }
+            GclExportRequest request = { project_dir, preset, templates, out };
+            char err[512];
+            if (gcl_export_project(&request, err, sizeof(err)) != 0) { fprintf(stderr, "Error: %s\n", err); return 1; }
+            return 0;
         }
         return build_project(argv[2], out);
     }
 #endif
-    if (strcmp(argv[1], "-new") == 0 && argc >= 3) {
-        int lua = 1, luaraylib = 1, py = 1, pyraylib = 1;
-        for (int i = 3; i < argc; i++) {
-            if (strcmp(argv[i], "--no-lua") == 0) lua = 0;
-            else if (strcmp(argv[i], "--lua") == 0) lua = 1;
-            else if (strcmp(argv[i], "--no-luaraylib") == 0) luaraylib = 0;
-            else if (strcmp(argv[i], "--luaraylib") == 0) luaraylib = 1;
-            else if (strcmp(argv[i], "--no-python") == 0) py = 0;
-            else if (strcmp(argv[i], "--python") == 0) py = 1;
-            else if (strcmp(argv[i], "--no-pyraylib") == 0) pyraylib = 0;
-            else if (strcmp(argv[i], "--pyraylib") == 0) pyraylib = 1;
+    if (strcmp(argv[1], "-new") == 0) {
+        if (argc < 3) {
+            command_usage_error("-new", "missing project path.",
+                                "-new <path> [--raylib|--no-raylib]");
+            return 2;
         }
-        return new_project(argv[2], lua, luaraylib, py, pyraylib);
-    }
-    if (strcmp(argv[1], "-pyhost") == 0 && argc >= 3) {
-        return pyhost(argv[2]);
-    }
-    if (strcmp(argv[1], "-pypip") == 0 && argc >= 3) {
-        return pypip(argc - 2, argv + 2);
-    }
-    /* "language ..." — simple_doc.md: gcl language <dirs> → build (delegates to makefile.py) */
-    if (strcmp(argv[1], "language") == 0) {
-        const char *cmd =
-#ifdef _WIN32
-            "python language\\makefile.py";
-#else
-            "python3 language/makefile.py";
-#endif
-        int rc = system(cmd);
-        return rc == 0 ? 0 : 1;
+        if (option_token(argv[2])) {
+            command_usage_error("-new", "expected a project path before project options.",
+                                "-new <path> [project options]");
+            return 2;
+        }
+        int raylib = 1;
+        for (int i = 3; i < argc; i++) {
+            if (strcmp(argv[i], "--raylib") == 0) raylib = 1;
+            else if (strcmp(argv[i], "--no-raylib") == 0) raylib = 0;
+            else {
+                command_usage_error("-new", "unknown project option.",
+                                    "-new <path> [--raylib|--no-raylib]");
+                return 2;
+            }
+        }
+        return new_project(argv[2], raylib);
     }
 
-    usage();
-    return 1;
+
+
+
+    unknown_command_error(argv[1]);
+    return 2;
 }

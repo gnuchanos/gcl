@@ -1,0 +1,12 @@
+#native <Stdio>
+
+// Build the companion library first on Linux:
+// cc -shared -fPIC 22_native_example.c -o gcl_example_native.so
+#extern <gcl_example_native.so>
+#register double example_double(double value);
+
+int main() {
+    Stdio.printf("doubled: {}\n", example_double(3.5));
+
+    return 0;
+}

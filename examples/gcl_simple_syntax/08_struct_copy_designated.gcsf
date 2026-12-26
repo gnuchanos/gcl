@@ -1,0 +1,32 @@
+#native <Stdio>
+
+typedef struct {
+    int id;
+    int age;
+    char name[20];
+} Person;
+
+int main() {
+    Person original = {
+        .id = 1,
+        .age = 25,
+        .name = "Ali"
+    };
+    Person copy = original;
+    copy.age = 30;
+
+    Stdio.printf(
+        "original: {} {} {}\n",
+        original.id,
+        original.age,
+        original.name
+    );
+    Stdio.printf(
+        "copy: {} {} {}\n",
+        copy.id,
+        copy.age,
+        copy.name
+    );
+
+    return 0;
+}

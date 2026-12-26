@@ -47,9 +47,6 @@ static const char *gcl_builtin_types[] = {
     NULL
 };
 
-/* Python completion disabled for now (user: "lua and python are not needed right now") */
-static const char *gcl_python_keywords[] = { NULL };
-
 /* ---- Raylib (GCL native module) ----
    gcl_Raylib_types[] = ALL raylib names (functions + types/constants).
    gcl_Raylib_type_names[] = only TYPE/constant names (for is_type classification).
@@ -219,16 +216,13 @@ static const char *gcl_Raygui_types[] = {
 
 static const char *gcl_Raygui_type_names[] = { NULL };
 
-/* Python completion disabled for now */
-static const char *gcl_python_raylib_names[] = { NULL };
-
 /* ---- Native modules (#native <X>) ----
    Shared by the LSP scanner (gcl_lsp_scan.c) and the editor completion
    (ide_editor.c) so a module loaded with `#native <X>` is recognized
    everywhere in the code, not only on the `#native <X>` line itself (todo #2).
    The runtime loads these as Library/<Name>.dll|.so. */
 static const char *gcl_native_modules[] = {
-    "Math","Stdio","Embed","Raylib","Raygui", NULL
+    "Math","Stdio","Raylib","Raygui", NULL
 };
 
 static const char *gcl_native_math_members[] = {
@@ -243,11 +237,7 @@ static const char *gcl_native_stdio_members[] = {
     "filesize","flushfile", NULL
 };
 
-static const char *gcl_native_embed_members[] = {
-    "Run","Stop","IsActive","GetValue","SendValue", NULL
-};
-
-/* Is 'name' one of the built-in native modules (Math/Stdio/Embed/Raylib/Raygui)? */
+/* Is 'name' one of the built-in native modules (Math/Stdio/Raylib/Raygui)? */
 static inline int gcl_is_native_module(const char *name) {
     if (!name) return 0;
     for (int i = 0; gcl_native_modules[i]; i++) {
@@ -262,7 +252,6 @@ static inline const char **gcl_native_module_members(const char *name) {
     if (!name) return NULL;
     if (strcmp(name, "Math") == 0)    return gcl_native_math_members;
     if (strcmp(name, "Stdio") == 0)   return gcl_native_stdio_members;
-    if (strcmp(name, "Embed") == 0)   return gcl_native_embed_members;
     if (strcmp(name, "Raylib") == 0)  return gcl_Raylib_types;
     if (strcmp(name, "Raygui") == 0)  return gcl_Raygui_types;
     return NULL;

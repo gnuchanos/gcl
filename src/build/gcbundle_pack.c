@@ -96,92 +96,23 @@ static int has_suffix(const char *p, const char *suf) {
     return 1;
 }
 
-/* Does p start with pre? */
-static int has_prefix(const char *p, const char *pre) {
-    return strncmp(p, pre, strlen(pre)) == 0;
-}
-
-/*
- * Python stdlib package names to skip. The Windows embed layout is
- *   Library/Embeded/Python_Runtime/Python/Lib/<pkg>/...
- * and the Linux (python-build-standalone) layout is
- *   Library/Embeded/Python_Runtime/Python/lib/python3.X/<pkg>/...
- * Because the prefix (Lib/ vs lib/python3.X/) DIFFERS between platforms, the
- * real package name is extracted and the decision is made from it. This way
- * test/tkinter/... are not embedded in the Linux build either (otherwise the
- * bundle bloats to ~1 GB).
- */
-static const char *const GCB_JUNK_PACKAGES[] = {
-    "test", "tests", "tkinter", "turtle", "idlelib", "ensurepip",
-    "curses", "dbm", "lib2to3", "venv", "wsgiref", "site-packages",
-    "turtledemo", "distutils", "setuptools", "pip", "unittest2",
-    NULL
-};
-
-static int is_junk_package(const char *name, size_t len) {
-    for (int i = 0; GCB_JUNK_PACKAGES[i]; i++) {
-        if (strlen(GCB_JUNK_PACKAGES[i]) == len &&
-            strncmp(name, GCB_JUNK_PACKAGES[i], len) == 0)
-            return 1;
-    }
-    return 0;
-}
-
-static int should_skip_python_stdlib(const char *rel) {
-    static const char *root = "Library/Embeded/Python_Runtime/Python/";
-    size_t rl = strlen(root);
-    if (strncmp(rel, root, rl) != 0) return 0;
-    const char *tail = rel + rl;
-
-    /* Windows: "Lib/..." ; Linux: "lib/python3.X/..." — skip the prefix */
-    if (has_prefix(tail, "Lib/")) {
-        tail += 4;
-    } else if (has_prefix(tail, "lib/python3.")) {
-        tail += 12;                                /* "python3." done */
-        while (*tail && *tail != '/') tail++;      /* skip the version digits */
-        if (*tail == '/') tail++;
-    } else {
-        return 0;
-    }
-
-    /* Is ANY '/'-separated component inside tail a junk package name?
-       (e.g. nested test dirs like ctypes/test, email/test, xml/test) */
-    const char *p = tail;
-    while (*p) {
-        const char *slash = strchr(p, '/');
-        size_t clen = slash ? (size_t)(slash - p) : strlen(p);
-        if (is_junk_package(p, clen)) return 1;
-        if (!slash) break;
-        p = slash + 1;
-    }
-    return 0;
-}
-
-/* Paths that must NOT be EMBEDDED into the package.
-   The reason for the 1.26 GB bundle: the runtime directory was embedded as-is
-   (full Python stdlib + libraylib.a + .lib/.h/.pyc + test/tkinter...).
-   These do not go into the package — the bundle drops to around ~176 MB. */
+/* Skip build artifacts and obsolete embedded runtime directories. */
 static int should_skip(const char *rel, int is_dir) {
     if (!rel || !rel[0]) return 0;
-
-    /* __pycache__ and compiled/intermediate files */
-    if (strstr(rel, "__pycache__")) return 1;
+    /* Export products live under the project while remaining outside the
+       package. Repacking a project must not recursively embed old exports. */
+    if (strcmp(rel, ".gcl_exports") == 0 || strncmp(rel, ".gcl_exports/", 13) == 0)
+        return 1;
+    if (strcmp(rel, "Library/Embeded") == 0 || strncmp(rel, "Library/Embeded/", 16) == 0)
+        return 1;
     if (!is_dir) {
-        if (has_suffix(rel, ".pyc") || has_suffix(rel, ".pyo") ||
-            has_suffix(rel, ".a")   || has_suffix(rel, ".lib") ||
-            has_suffix(rel, ".o")   || has_suffix(rel, ".def") ||
+        if (has_suffix(rel, ".a") || has_suffix(rel, ".lib") ||
+            has_suffix(rel, ".o") || has_suffix(rel, ".def") ||
             has_suffix(rel, ".pdb") || has_suffix(rel, ".exp") ||
-            has_suffix(rel, ".h"))
+            has_suffix(rel, ".h")) return 1;
+        if (strcmp(rel, "Library/Embed.so") == 0 || strcmp(rel, "Library/Embed.dll") == 0)
             return 1;
     }
-
-    /* Windows embed by-products (Scripts/, libs/) — not needed at runtime */
-    if (has_prefix(rel, "Library/Embeded/Python_Runtime/Python/Scripts")) return 1;
-    if (has_prefix(rel, "Library/Embeded/Python_Runtime/Python/libs")) return 1;
-
-    /* Unnecessary Python stdlib packages (Windows Lib/ + Linux lib/python3.X/) */
-    if (should_skip_python_stdlib(rel)) return 1;
-
     return 0;
 }
 

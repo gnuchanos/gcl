@@ -28,6 +28,8 @@
 #include <string.h>
 #include <ctype.h>
 #include <stdio.h>
+#include <limits.h>
+#include <stdint.h>
 
 typedef struct {
     const char *src;
@@ -128,30 +130,85 @@ static GclDiag *lex_error(Lexer *lx, GclDiagCode code, GclSpan span,
 }
 
 /* GCL keyword list (simple_doc.md) */
-static const char *g_keywords[] = {
-    "if","else","while","for","switch","case","default","break","continue",
-    "return","struct","enum","typedef","const","public","private",
-    "global","local","inline","sizeof","strlen",
-    "true","false","null",
-    /* Hata yakalama: try/catch/finally/throw (raise = throw takma adi). */
-    "try","catch","finally","throw","raise",
-    /* Temizlik: `defer <stmt>;` govde blogu kapaninca (LIFO) calisir. */
-    "defer",
-    NULL
-};
+/* Sorted by byte order for binary search. Compare slices directly, including
+   identifiers longer than any fixed-size buffer. */
+static GclTokenType word_type(const char *text, size_t len) {
+    static const struct { const char *text; size_t len; GclTokenType type; } words[] = {
+        {"bool", sizeof("bool") - 1, TOK_TYPE_NAME},
+        {"break", sizeof("break") - 1, TOK_KEYWORD},
+        {"case", sizeof("case") - 1, TOK_KEYWORD},
+        {"catch", sizeof("catch") - 1, TOK_KEYWORD},
+        {"char", sizeof("char") - 1, TOK_TYPE_NAME},
+        {"const", sizeof("const") - 1, TOK_KEYWORD},
+        {"continue", sizeof("continue") - 1, TOK_KEYWORD},
+        {"default", sizeof("default") - 1, TOK_KEYWORD},
+        {"defer", sizeof("defer") - 1, TOK_KEYWORD},
+        {"double", sizeof("double") - 1, TOK_TYPE_NAME},
+        {"else", sizeof("else") - 1, TOK_KEYWORD},
+        {"enum", sizeof("enum") - 1, TOK_KEYWORD},
+        {"false", sizeof("false") - 1, TOK_KEYWORD},
+        {"finally", sizeof("finally") - 1, TOK_KEYWORD},
+        {"float", sizeof("float") - 1, TOK_TYPE_NAME},
+        {"float128", sizeof("float128") - 1, TOK_TYPE_NAME},
+        {"float16", sizeof("float16") - 1, TOK_TYPE_NAME},
+        {"float32", sizeof("float32") - 1, TOK_TYPE_NAME},
+        {"float64", sizeof("float64") - 1, TOK_TYPE_NAME},
+        {"for", sizeof("for") - 1, TOK_KEYWORD},
+        {"gcChar", sizeof("gcChar") - 1, TOK_TYPE_NAME},
+        {"global", sizeof("global") - 1, TOK_KEYWORD},
+        {"if", sizeof("if") - 1, TOK_KEYWORD},
+        {"inline", sizeof("inline") - 1, TOK_KEYWORD},
+        {"int", sizeof("int") - 1, TOK_TYPE_NAME},
+        {"int128", sizeof("int128") - 1, TOK_TYPE_NAME},
+        {"int16", sizeof("int16") - 1, TOK_TYPE_NAME},
+        {"int32", sizeof("int32") - 1, TOK_TYPE_NAME},
+        {"int64", sizeof("int64") - 1, TOK_TYPE_NAME},
+        {"int8", sizeof("int8") - 1, TOK_TYPE_NAME},
+        {"local", sizeof("local") - 1, TOK_KEYWORD},
+        {"long", sizeof("long") - 1, TOK_TYPE_NAME},
+        {"null", sizeof("null") - 1, TOK_KEYWORD},
+        {"private", sizeof("private") - 1, TOK_KEYWORD},
+        {"public", sizeof("public") - 1, TOK_KEYWORD},
+        {"raise", sizeof("raise") - 1, TOK_KEYWORD},
+        {"return", sizeof("return") - 1, TOK_KEYWORD},
+        {"short", sizeof("short") - 1, TOK_TYPE_NAME},
+        {"sizeof", sizeof("sizeof") - 1, TOK_KEYWORD},
+        {"strlen", sizeof("strlen") - 1, TOK_KEYWORD},
+        {"struct", sizeof("struct") - 1, TOK_KEYWORD},
+        {"switch", sizeof("switch") - 1, TOK_KEYWORD},
+        {"throw", sizeof("throw") - 1, TOK_KEYWORD},
+        {"true", sizeof("true") - 1, TOK_KEYWORD},
+        {"try", sizeof("try") - 1, TOK_KEYWORD},
+        {"typedef", sizeof("typedef") - 1, TOK_KEYWORD},
+        {"uint128", sizeof("uint128") - 1, TOK_TYPE_NAME},
+        {"uint16", sizeof("uint16") - 1, TOK_TYPE_NAME},
+        {"uint32", sizeof("uint32") - 1, TOK_TYPE_NAME},
+        {"uint64", sizeof("uint64") - 1, TOK_TYPE_NAME},
+        {"uint8", sizeof("uint8") - 1, TOK_TYPE_NAME},
+        {"unsigned", sizeof("unsigned") - 1, TOK_TYPE_NAME},
+        {"void", sizeof("void") - 1, TOK_TYPE_NAME},
+        {"while", sizeof("while") - 1, TOK_KEYWORD},
+    };
+    size_t lo = 0, hi = sizeof(words) / sizeof(words[0]);
+    while (lo < hi) {
+        size_t mid = lo + (hi - lo) / 2;
+        size_t n = len < words[mid].len ? len : words[mid].len;
+        int cmp = memcmp(text, words[mid].text, n);
+        if (!cmp) cmp = (len > words[mid].len) - (len < words[mid].len);
+        if (!cmp) return words[mid].type;
+        if (cmp < 0) hi = mid;
+        else lo = mid + 1;
+    }
+    return TOK_IDENT;
+}
 
-static const char *g_type_names[] = {
-    "int8","int16","int32","int64","int128",
-    "float16","float32","float64","float128",
-    "uint8","uint16","uint32","uint64","uint128",
-    "char","short","int","long","float","double","unsigned","void","bool",
-    "gcChar",
-    NULL
-};
+
 
 static int push_token(GclTokenList *list, GclTokenType type, const char *lex, size_t len, int line, int col, double num) {
     if (list->count >= list->cap) {
+        if (list->cap > INT_MAX / 2) return -1;
         int nc = list->cap ? list->cap * 2 : 64;
+        if ((size_t)nc > SIZE_MAX / sizeof(GclToken)) return -1;
         GclToken *nt = (GclToken *)realloc(list->tokens, (size_t)nc * sizeof(GclToken));
         if (!nt) return -1;
         list->tokens = nt;
@@ -194,6 +251,10 @@ static GclTokenList *lex_scan(const char *src, size_t len, GclDiagList *diags) {
     lx.diags = diags;
     lx.failed = 0;
 
+    /* A failed growth must never leave a partial token stream usable. */
+#define PUSH_TOKEN(...) do { \
+    if (push_token(__VA_ARGS__) != 0) { lx.failed = 1; goto scan_done; } \
+} while (0)
     while (lx.pos < lx.len) {
         char c = src[lx.pos];
 
@@ -321,7 +382,7 @@ static GclTokenList *lex_scan(const char *src, size_t len, GclDiagList *diags) {
                token uretilir; parser bunu AST_EXPR_FLOAT'a cevirir (65).
                Aksi halde `'A'+1` = 1, `c == 'A'` = 0, `'A'*2` = 0 gibi SESSIZ
                yanlis sonuclar cikiyordu (string olarak islendigi icin). */
-            push_token(list, quote == '\'' ? TOK_CHAR : TOK_STRING,
+            PUSH_TOKEN(list, quote == '\'' ? TOK_CHAR : TOK_STRING,
                        start, (size_t)(src + lx.pos - start), sline, scol, 0);
             continue;
         }
@@ -405,8 +466,17 @@ static GclTokenList *lex_scan(const char *src, size_t len, GclDiagList *diags) {
                                         "exponent, e.g. 1e30");
                 break;
             }
-            double num = is_hex ? (double)strtoll(start, NULL, 16) : strtod(start, NULL);
-            push_token(list, TOK_NUMBER, start, (size_t)(src + lx.pos - start), sline, scol, num);
+            /* The public lexer accepts a length-delimited source. Conversion
+               functions require a terminator and must not read the next byte. */
+            size_t n = (size_t)(src + lx.pos - start);
+            char local[128];
+            char *literal = n < sizeof(local) ? local : (char *)malloc(n + 1);
+            if (!literal) { lx.failed = 1; goto scan_done; }
+            memcpy(literal, start, n);
+            literal[n] = '\0';
+            double num = is_hex ? (double)strtoll(literal, NULL, 16) : strtod(literal, NULL);
+            if (literal != local) free(literal);
+            PUSH_TOKEN(list, TOK_NUMBER, start, (size_t)(src + lx.pos - start), sline, scol, num);
             continue;
         }
 
@@ -416,20 +486,8 @@ static GclTokenList *lex_scan(const char *src, size_t len, GclDiagList *diags) {
             int sline = lx.line, scol = lx.col;
             while (lx.pos < lx.len && is_ident(src[lx.pos])) { lx.pos++; lx.col++; }
             size_t wl = (size_t)(src + lx.pos - start);
-            char word[256];
-            size_t cp = wl < sizeof(word) - 1 ? wl : sizeof(word) - 1;
-            memcpy(word, start, cp); word[cp] = '\0';
-
-            GclTokenType tt = TOK_IDENT;
-            for (int i = 0; g_keywords[i]; i++) {
-                if (strcmp(word, g_keywords[i]) == 0) { tt = TOK_KEYWORD; break; }
-            }
-            if (tt == TOK_IDENT) {
-                for (int i = 0; g_type_names[i]; i++) {
-                    if (strcmp(word, g_type_names[i]) == 0) { tt = TOK_TYPE_NAME; break; }
-                }
-            }
-            push_token(list, tt, start, wl, sline, scol, 0);
+            GclTokenType tt = word_type(start, wl);
+            PUSH_TOKEN(list, tt, start, wl, sline, scol, 0);
             continue;
         }
 
@@ -460,79 +518,79 @@ static GclTokenList *lex_scan(const char *src, size_t len, GclDiagList *diags) {
             const char *start = src + lx.pos;
             int sline = lx.line, scol = lx.col;
             while (lx.pos < lx.len && src[lx.pos] != '\n') { lx.pos++; lx.col++; }
-            push_token(list, TOK_PREPROC, start, (size_t)(src + lx.pos - start), sline, scol, 0);
+            PUSH_TOKEN(list, TOK_PREPROC, start, (size_t)(src + lx.pos - start), sline, scol, 0);
             continue;
         }
 
         /* operators/punctuation */
         switch (c) {
-            case '(': push_token(list, TOK_LPAREN, src+lx.pos, 1, lx.line, lx.col, 0); lx.pos++; lx.col++; break;
-            case ')': push_token(list, TOK_RPAREN, src+lx.pos, 1, lx.line, lx.col, 0); lx.pos++; lx.col++; break;
-            case '{': push_token(list, TOK_LBRACE, src+lx.pos, 1, lx.line, lx.col, 0); lx.pos++; lx.col++; break;
-            case '}': push_token(list, TOK_RBRACE, src+lx.pos, 1, lx.line, lx.col, 0); lx.pos++; lx.col++; break;
-            case '[': push_token(list, TOK_LBRACKET, src+lx.pos, 1, lx.line, lx.col, 0); lx.pos++; lx.col++; break;
-            case ']': push_token(list, TOK_RBRACKET, src+lx.pos, 1, lx.line, lx.col, 0); lx.pos++; lx.col++; break;
-            case ',': push_token(list, TOK_COMMA, src+lx.pos, 1, lx.line, lx.col, 0); lx.pos++; lx.col++; break;
-            case ';': push_token(list, TOK_SEMI, src+lx.pos, 1, lx.line, lx.col, 0); lx.pos++; lx.col++; break;
-            case '.': push_token(list, TOK_DOT, src+lx.pos, 1, lx.line, lx.col, 0); lx.pos++; lx.col++; break;
-            case ':': push_token(list, TOK_COLON, src+lx.pos, 1, lx.line, lx.col, 0); lx.pos++; lx.col++; break;
-            case '?': push_token(list, TOK_QUESTION, src+lx.pos, 1, lx.line, lx.col, 0); lx.pos++; lx.col++; break;
-            case '@': push_token(list, TOK_AT, src+lx.pos, 1, lx.line, lx.col, 0); lx.pos++; lx.col++; break;
+            case '(': PUSH_TOKEN(list, TOK_LPAREN, src+lx.pos, 1, lx.line, lx.col, 0); lx.pos++; lx.col++; break;
+            case ')': PUSH_TOKEN(list, TOK_RPAREN, src+lx.pos, 1, lx.line, lx.col, 0); lx.pos++; lx.col++; break;
+            case '{': PUSH_TOKEN(list, TOK_LBRACE, src+lx.pos, 1, lx.line, lx.col, 0); lx.pos++; lx.col++; break;
+            case '}': PUSH_TOKEN(list, TOK_RBRACE, src+lx.pos, 1, lx.line, lx.col, 0); lx.pos++; lx.col++; break;
+            case '[': PUSH_TOKEN(list, TOK_LBRACKET, src+lx.pos, 1, lx.line, lx.col, 0); lx.pos++; lx.col++; break;
+            case ']': PUSH_TOKEN(list, TOK_RBRACKET, src+lx.pos, 1, lx.line, lx.col, 0); lx.pos++; lx.col++; break;
+            case ',': PUSH_TOKEN(list, TOK_COMMA, src+lx.pos, 1, lx.line, lx.col, 0); lx.pos++; lx.col++; break;
+            case ';': PUSH_TOKEN(list, TOK_SEMI, src+lx.pos, 1, lx.line, lx.col, 0); lx.pos++; lx.col++; break;
+            case '.': PUSH_TOKEN(list, TOK_DOT, src+lx.pos, 1, lx.line, lx.col, 0); lx.pos++; lx.col++; break;
+            case ':': PUSH_TOKEN(list, TOK_COLON, src+lx.pos, 1, lx.line, lx.col, 0); lx.pos++; lx.col++; break;
+            case '?': PUSH_TOKEN(list, TOK_QUESTION, src+lx.pos, 1, lx.line, lx.col, 0); lx.pos++; lx.col++; break;
+            case '@': PUSH_TOKEN(list, TOK_AT, src+lx.pos, 1, lx.line, lx.col, 0); lx.pos++; lx.col++; break;
             case '&':
-                if (lx.pos + 1 < lx.len && src[lx.pos+1] == '&') { push_token(list, TOK_AMPAMP, src+lx.pos, 2, lx.line, lx.col, 0); lx.pos += 2; lx.col += 2; }
-                else if (lx.pos + 1 < lx.len && src[lx.pos+1] == '=') { push_token(list, TOK_ANDEQ, src+lx.pos, 2, lx.line, lx.col, 0); lx.pos += 2; lx.col += 2; }
-                else { push_token(list, TOK_AND, src+lx.pos, 1, lx.line, lx.col, 0); lx.pos++; lx.col++; }
+                if (lx.pos + 1 < lx.len && src[lx.pos+1] == '&') { PUSH_TOKEN(list, TOK_AMPAMP, src+lx.pos, 2, lx.line, lx.col, 0); lx.pos += 2; lx.col += 2; }
+                else if (lx.pos + 1 < lx.len && src[lx.pos+1] == '=') { PUSH_TOKEN(list, TOK_ANDEQ, src+lx.pos, 2, lx.line, lx.col, 0); lx.pos += 2; lx.col += 2; }
+                else { PUSH_TOKEN(list, TOK_AND, src+lx.pos, 1, lx.line, lx.col, 0); lx.pos++; lx.col++; }
                 break;
             case '|':
-                if (lx.pos + 1 < lx.len && src[lx.pos+1] == '|') { push_token(list, TOK_PIPEPIPE, src+lx.pos, 2, lx.line, lx.col, 0); lx.pos += 2; lx.col += 2; }
-                else if (lx.pos + 1 < lx.len && src[lx.pos+1] == '=') { push_token(list, TOK_OREQ, src+lx.pos, 2, lx.line, lx.col, 0); lx.pos += 2; lx.col += 2; }
-                else { push_token(list, TOK_OR, src+lx.pos, 1, lx.line, lx.col, 0); lx.pos++; lx.col++; }
+                if (lx.pos + 1 < lx.len && src[lx.pos+1] == '|') { PUSH_TOKEN(list, TOK_PIPEPIPE, src+lx.pos, 2, lx.line, lx.col, 0); lx.pos += 2; lx.col += 2; }
+                else if (lx.pos + 1 < lx.len && src[lx.pos+1] == '=') { PUSH_TOKEN(list, TOK_OREQ, src+lx.pos, 2, lx.line, lx.col, 0); lx.pos += 2; lx.col += 2; }
+                else { PUSH_TOKEN(list, TOK_OR, src+lx.pos, 1, lx.line, lx.col, 0); lx.pos++; lx.col++; }
                 break;
             case '^':
-                if (lx.pos + 1 < lx.len && src[lx.pos+1] == '=') { push_token(list, TOK_XOREQ, src+lx.pos, 2, lx.line, lx.col, 0); lx.pos += 2; lx.col += 2; }
-                else { push_token(list, TOK_XOR, src+lx.pos, 1, lx.line, lx.col, 0); lx.pos++; lx.col++; }
+                if (lx.pos + 1 < lx.len && src[lx.pos+1] == '=') { PUSH_TOKEN(list, TOK_XOREQ, src+lx.pos, 2, lx.line, lx.col, 0); lx.pos += 2; lx.col += 2; }
+                else { PUSH_TOKEN(list, TOK_XOR, src+lx.pos, 1, lx.line, lx.col, 0); lx.pos++; lx.col++; }
                 break;
-            case '~': push_token(list, TOK_TILDE, src+lx.pos, 1, lx.line, lx.col, 0); lx.pos++; lx.col++; break;
+            case '~': PUSH_TOKEN(list, TOK_TILDE, src+lx.pos, 1, lx.line, lx.col, 0); lx.pos++; lx.col++; break;
             case '+':
-                if (lx.pos + 1 < lx.len && src[lx.pos+1] == '+') { push_token(list, TOK_PLUSPLUS, src+lx.pos, 2, lx.line, lx.col, 0); lx.pos += 2; lx.col += 2; }
-                else if (lx.pos + 1 < lx.len && src[lx.pos+1] == '=') { push_token(list, TOK_PLUSEQ, src+lx.pos, 2, lx.line, lx.col, 0); lx.pos += 2; lx.col += 2; }
-                else { push_token(list, TOK_PLUS, src+lx.pos, 1, lx.line, lx.col, 0); lx.pos++; lx.col++; }
+                if (lx.pos + 1 < lx.len && src[lx.pos+1] == '+') { PUSH_TOKEN(list, TOK_PLUSPLUS, src+lx.pos, 2, lx.line, lx.col, 0); lx.pos += 2; lx.col += 2; }
+                else if (lx.pos + 1 < lx.len && src[lx.pos+1] == '=') { PUSH_TOKEN(list, TOK_PLUSEQ, src+lx.pos, 2, lx.line, lx.col, 0); lx.pos += 2; lx.col += 2; }
+                else { PUSH_TOKEN(list, TOK_PLUS, src+lx.pos, 1, lx.line, lx.col, 0); lx.pos++; lx.col++; }
                 break;
             case '-':
-                if (lx.pos + 1 < lx.len && src[lx.pos+1] == '-') { push_token(list, TOK_MINUSMINUS, src+lx.pos, 2, lx.line, lx.col, 0); lx.pos += 2; lx.col += 2; }
-                else if (lx.pos + 1 < lx.len && src[lx.pos+1] == '=') { push_token(list, TOK_MINUSEQ, src+lx.pos, 2, lx.line, lx.col, 0); lx.pos += 2; lx.col += 2; }
-                else { push_token(list, TOK_MINUS, src+lx.pos, 1, lx.line, lx.col, 0); lx.pos++; lx.col++; }
+                if (lx.pos + 1 < lx.len && src[lx.pos+1] == '-') { PUSH_TOKEN(list, TOK_MINUSMINUS, src+lx.pos, 2, lx.line, lx.col, 0); lx.pos += 2; lx.col += 2; }
+                else if (lx.pos + 1 < lx.len && src[lx.pos+1] == '=') { PUSH_TOKEN(list, TOK_MINUSEQ, src+lx.pos, 2, lx.line, lx.col, 0); lx.pos += 2; lx.col += 2; }
+                else { PUSH_TOKEN(list, TOK_MINUS, src+lx.pos, 1, lx.line, lx.col, 0); lx.pos++; lx.col++; }
                 break;
             case '*':
-                if (lx.pos + 1 < lx.len && src[lx.pos+1] == '=') { push_token(list, TOK_STAREQ, src+lx.pos, 2, lx.line, lx.col, 0); lx.pos += 2; lx.col += 2; }
-                else { push_token(list, TOK_STAR, src+lx.pos, 1, lx.line, lx.col, 0); lx.pos++; lx.col++; }
+                if (lx.pos + 1 < lx.len && src[lx.pos+1] == '=') { PUSH_TOKEN(list, TOK_STAREQ, src+lx.pos, 2, lx.line, lx.col, 0); lx.pos += 2; lx.col += 2; }
+                else { PUSH_TOKEN(list, TOK_STAR, src+lx.pos, 1, lx.line, lx.col, 0); lx.pos++; lx.col++; }
                 break;
             case '/':
-                if (lx.pos + 1 < lx.len && src[lx.pos+1] == '=') { push_token(list, TOK_SLASHEQ, src+lx.pos, 2, lx.line, lx.col, 0); lx.pos += 2; lx.col += 2; }
-                else { push_token(list, TOK_SLASH, src+lx.pos, 1, lx.line, lx.col, 0); lx.pos++; lx.col++; }
+                if (lx.pos + 1 < lx.len && src[lx.pos+1] == '=') { PUSH_TOKEN(list, TOK_SLASHEQ, src+lx.pos, 2, lx.line, lx.col, 0); lx.pos += 2; lx.col += 2; }
+                else { PUSH_TOKEN(list, TOK_SLASH, src+lx.pos, 1, lx.line, lx.col, 0); lx.pos++; lx.col++; }
                 break;
             case '%':
-                if (lx.pos + 1 < lx.len && src[lx.pos+1] == '=') { push_token(list, TOK_PERCENTEQ, src+lx.pos, 2, lx.line, lx.col, 0); lx.pos += 2; lx.col += 2; }
-                else { push_token(list, TOK_PERCENT, src+lx.pos, 1, lx.line, lx.col, 0); lx.pos++; lx.col++; }
+                if (lx.pos + 1 < lx.len && src[lx.pos+1] == '=') { PUSH_TOKEN(list, TOK_PERCENTEQ, src+lx.pos, 2, lx.line, lx.col, 0); lx.pos += 2; lx.col += 2; }
+                else { PUSH_TOKEN(list, TOK_PERCENT, src+lx.pos, 1, lx.line, lx.col, 0); lx.pos++; lx.col++; }
                 break;
             case '=':
-                if (lx.pos + 1 < lx.len && src[lx.pos+1] == '=') { push_token(list, TOK_EQ, src+lx.pos, 2, lx.line, lx.col, 0); lx.pos += 2; lx.col += 2; }
-                else if (lx.pos + 1 < lx.len && src[lx.pos+1] == '>') { push_token(list, TOK_GE, src+lx.pos, 2, lx.line, lx.col, 0); lx.pos += 2; lx.col += 2; } /* => greater equal (simple_doc) */
-                else { push_token(list, TOK_ASSIGN, src+lx.pos, 1, lx.line, lx.col, 0); lx.pos++; lx.col++; }
+                if (lx.pos + 1 < lx.len && src[lx.pos+1] == '=') { PUSH_TOKEN(list, TOK_EQ, src+lx.pos, 2, lx.line, lx.col, 0); lx.pos += 2; lx.col += 2; }
+                else if (lx.pos + 1 < lx.len && src[lx.pos+1] == '>') { PUSH_TOKEN(list, TOK_GE, src+lx.pos, 2, lx.line, lx.col, 0); lx.pos += 2; lx.col += 2; } /* => greater equal (simple_doc) */
+                else { PUSH_TOKEN(list, TOK_ASSIGN, src+lx.pos, 1, lx.line, lx.col, 0); lx.pos++; lx.col++; }
                 break;
             case '!':
-                if (lx.pos + 1 < lx.len && src[lx.pos+1] == '=') { push_token(list, TOK_NE, src+lx.pos, 2, lx.line, lx.col, 0); lx.pos += 2; lx.col += 2; }
-                else { push_token(list, TOK_NOT, src+lx.pos, 1, lx.line, lx.col, 0); lx.pos++; lx.col++; }
+                if (lx.pos + 1 < lx.len && src[lx.pos+1] == '=') { PUSH_TOKEN(list, TOK_NE, src+lx.pos, 2, lx.line, lx.col, 0); lx.pos += 2; lx.col += 2; }
+                else { PUSH_TOKEN(list, TOK_NOT, src+lx.pos, 1, lx.line, lx.col, 0); lx.pos++; lx.col++; }
                 break;
             case '<':
-                if (lx.pos + 1 < lx.len && src[lx.pos+1] == '=') { push_token(list, TOK_LE, src+lx.pos, 2, lx.line, lx.col, 0); lx.pos += 2; lx.col += 2; }
-                else if (lx.pos + 1 < lx.len && src[lx.pos+1] == '<') { push_token(list, TOK_SHL, src+lx.pos, 2, lx.line, lx.col, 0); lx.pos += 2; lx.col += 2; }
-                else { push_token(list, TOK_LT, src+lx.pos, 1, lx.line, lx.col, 0); lx.pos++; lx.col++; }
+                if (lx.pos + 1 < lx.len && src[lx.pos+1] == '=') { PUSH_TOKEN(list, TOK_LE, src+lx.pos, 2, lx.line, lx.col, 0); lx.pos += 2; lx.col += 2; }
+                else if (lx.pos + 1 < lx.len && src[lx.pos+1] == '<') { PUSH_TOKEN(list, TOK_SHL, src+lx.pos, 2, lx.line, lx.col, 0); lx.pos += 2; lx.col += 2; }
+                else { PUSH_TOKEN(list, TOK_LT, src+lx.pos, 1, lx.line, lx.col, 0); lx.pos++; lx.col++; }
                 break;
             case '>':
-                if (lx.pos + 1 < lx.len && src[lx.pos+1] == '=') { push_token(list, TOK_GE, src+lx.pos, 2, lx.line, lx.col, 0); lx.pos += 2; lx.col += 2; }
-                else if (lx.pos + 1 < lx.len && src[lx.pos+1] == '>') { push_token(list, TOK_SHR, src+lx.pos, 2, lx.line, lx.col, 0); lx.pos += 2; lx.col += 2; }
-                else { push_token(list, TOK_GT, src+lx.pos, 1, lx.line, lx.col, 0); lx.pos++; lx.col++; }
+                if (lx.pos + 1 < lx.len && src[lx.pos+1] == '=') { PUSH_TOKEN(list, TOK_GE, src+lx.pos, 2, lx.line, lx.col, 0); lx.pos += 2; lx.col += 2; }
+                else if (lx.pos + 1 < lx.len && src[lx.pos+1] == '>') { PUSH_TOKEN(list, TOK_SHR, src+lx.pos, 2, lx.line, lx.col, 0); lx.pos += 2; lx.col += 2; }
+                else { PUSH_TOKEN(list, TOK_GT, src+lx.pos, 1, lx.line, lx.col, 0); lx.pos++; lx.col++; }
                 break;
             default: {
                 /* Name the character. "unexpected character" alone forced the user
@@ -556,8 +614,10 @@ static GclTokenList *lex_scan(const char *src, size_t len, GclDiagList *diags) {
         }
     }
 
-    push_token(list, TOK_EOF, src + lx.len, 0, lx.line, lx.col, 0);
+    PUSH_TOKEN(list, TOK_EOF, src + lx.len, 0, lx.line, lx.col, 0);
 
+    scan_done:
+#undef PUSH_TOKEN
     if (lx.failed) {
         gcl_token_free(list);
         return NULL;

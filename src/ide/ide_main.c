@@ -1,4 +1,6 @@
 #include "gcl_ide_internal.h"
+#include "../include/gcl_ui_font.h"
+#include <ctype.h>
 
 static Texture2D s_bg_texture = { 0 };
 static Texture2D s_logo_texture = { 0 };
@@ -26,6 +28,158 @@ static void ide_asset_path(char *out, size_t outsz, const char *name) {
         snprintf(out, outsz, "%s/assets/%s", dir, name);
     } else {
         snprintf(out, outsz, "assets/%s", name);
+    }
+}
+
+
+/* Commands are also the completion candidates shown in the palette. */
+typedef struct {
+    const char *label;
+    const char *keywords;
+    const char *doc_file;
+    MenuAction action;
+} PaletteCommand;
+
+static const PaletteCommand palette_commands[] = {
+    { "doc GCL", "documentation reference help", "gcl.txt", MACT_NONE },
+    { "Run current file", "execute play F5", NULL, MACT_RUN },
+    { "Open file", "browse", NULL, MACT_OPEN_FILE },
+    { "Save file", "write", NULL, MACT_SAVE },
+    { "Toggle output", "console", NULL, MACT_TOGGLE_OUTPUT },
+    { "Toggle explorer", "sidebar", NULL, MACT_TOGGLE_EXPLORER },
+    { "Settings", "preferences", NULL, MACT_SETTINGS },
+    { "Keyboard shortcuts", "help", NULL, MACT_HELP }
+};
+#define PALETTE_COUNT ((int)(sizeof(palette_commands) / sizeof(palette_commands[0])))
+
+static int palette_contains(const char *text, const char *word) {
+    if (!word[0]) return 1;
+    for (; *text; ++text) {
+        const char *a = text, *b = word;
+        while (*a && *b && tolower((unsigned char)*a) == tolower((unsigned char)*b)) {
+            ++a; ++b;
+        }
+        if (!*b) return 1;
+    }
+    return 0;
+}
+
+/* Match each query word against the label or its keywords. */
+static int palette_results(const char *query, int *indices) {
+    char words[128];
+    size_t n = strlen(query);
+    if (n >= sizeof(words)) n = sizeof(words) - 1;
+    memcpy(words, query, n); words[n] = 0;
+    char *q = words;
+    while (*q == ' ' || *q == '>') ++q;
+    int count = 0;
+    for (int i = 0; i < PALETTE_COUNT; ++i) {
+        int match = 1;
+        char *w = q;
+        while (*w) {
+            while (*w == ' ') ++w;
+            if (!*w) break;
+            char *end = w;
+            while (*end && *end != ' ') ++end;
+            char saved = *end; *end = 0;
+            if (!palette_contains(palette_commands[i].label, w) &&
+                !palette_contains(palette_commands[i].keywords, w)) match = 0;
+            *end = saved;
+            if (!match || !saved) break;
+            w = end + 1;
+        }
+        if (match) indices[count++] = i;
+    }
+    return count;
+}
+
+static Rectangle palette_box(int w) {
+    float width = fminf(620.0f, fmaxf(260.0f, (float)w - 32.0f));
+    return (Rectangle){ ((float)w - width) * 0.5f, 64.0f, width, 0.0f };
+}
+
+static void palette_execute(Editor *ed, int index) {
+    if (index < 0 || index >= PALETTE_COUNT) return;
+    const PaletteCommand *cmd = &palette_commands[index];
+    ed->palette_open = 0;
+    if (cmd->doc_file) {
+        char name[128], path[4096];
+        snprintf(name, sizeof(name), "docs/%s", cmd->doc_file);
+        ide_asset_path(path, sizeof(path), name);
+        tab_add(ed, path);
+    } else {
+        menu_action_run(ed, cmd->action);
+    }
+}
+
+static void palette_input(Editor *ed, int w) {
+    char old[sizeof(ed->palette_input)];
+    memcpy(old, ed->palette_input, sizeof(old));
+    textbox_process(ed->palette_input, sizeof(ed->palette_input),
+                    &ed->palette_caret, &ed->palette_anchor);
+    if (strcmp(old, ed->palette_input) != 0) ed->palette_selected = 0;
+    int indices[PALETTE_COUNT], n = palette_results(ed->palette_input, indices);
+    if (IsKeyPressed(KEY_ESCAPE)) { ed->palette_open = 0; return; }
+    if (n == 0) { ed->palette_selected = 0; return; }
+    if (ed->palette_selected >= n) ed->palette_selected = n - 1;
+    if (IsKeyPressed(KEY_DOWN)) ed->palette_selected = (ed->palette_selected + 1) % n;
+    if (IsKeyPressed(KEY_UP)) ed->palette_selected = (ed->palette_selected + n - 1) % n;
+    if (IsKeyPressed(KEY_TAB)) {
+        snprintf(ed->palette_input, sizeof(ed->palette_input), "%s",
+                 palette_commands[indices[ed->palette_selected]].label);
+        ed->palette_caret = ed->palette_anchor = strlen(ed->palette_input);
+        ed->palette_selected = 0;
+        return;
+    }
+    if (IsKeyPressed(KEY_ENTER) || IsKeyPressed(KEY_KP_ENTER)) {
+        palette_execute(ed, indices[ed->palette_selected]); return;
+    }
+    if (IsMouseButtonPressed(MOUSE_BUTTON_LEFT)) {
+        Rectangle box = palette_box(w);
+        Vector2 mouse = GetMousePosition();
+        if (mouse.x < box.x || mouse.x > box.x + box.width ||
+            mouse.y < box.y || mouse.y > box.y + 54 + n * 28) {
+            ed->palette_open = 0; return;
+        }
+        int row = (int)((mouse.y - box.y - 54) / 28);
+        if (mouse.y >= box.y + 54 && row >= 0 && row < n)
+            palette_execute(ed, indices[row]);
+    }
+}
+
+static void palette_draw(const Editor *ed, int w, const GclIdeTheme *t) {
+    Rectangle box = palette_box(w);
+    int indices[PALETTE_COUNT], n = palette_results(ed->palette_input, indices);
+    int height = 54 + (n ? n * 28 : 28) + 6;
+    DrawRectangle((int)box.x, (int)box.y, (int)box.width, height, t->popup_bg);
+    DrawRectangleLinesEx((Rectangle){box.x, box.y, box.width, (float)height}, 1, t->accent);
+    DrawRectangle((int)box.x + 8, (int)box.y + 8, (int)box.width - 16, 38, t->panel_bg);
+    DrawText(">", (int)box.x + 16, (int)box.y + 17, 18, t->accent);
+    {
+        char before_caret[128];
+        size_t caret = ed->palette_caret;
+        size_t length = strlen(ed->palette_input);
+        if (caret > length) caret = length;
+        memcpy(before_caret, ed->palette_input, caret);
+        before_caret[caret] = 0;
+        int caret_width = MeasureText(before_caret, 18);
+        int available = (int)box.width - 54;
+        int offset = caret_width > available ? caret_width - available : 0;
+        BeginScissorMode((int)box.x + 36, (int)box.y + 9, (int)box.width - 46, 36);
+        DrawText(ed->palette_input[0] ? ed->palette_input : "Type a command, e.g. doc",
+                 (int)box.x + 38 - offset, (int)box.y + 17, 18,
+                 ed->palette_input[0] ? t->text : t->gutter);
+        if (((int)(GetTime() * 2.0) % 2) == 0)
+            DrawRectangle((int)box.x + 38 + caret_width - offset, (int)box.y + 14, 2, 25, t->accent);
+        EndScissorMode();
+    }
+    if (!n) DrawText("No matching commands", (int)box.x + 14, (int)box.y + 58, 16, t->gutter);
+    for (int i = 0; i < n; ++i) {
+        int y = (int)box.y + 54 + i * 28;
+        if (i == ed->palette_selected)
+            DrawRectangle((int)box.x + 5, y, (int)box.width - 10, 28, t->panel_bg);
+        DrawText(palette_commands[indices[i]].label, (int)box.x + 14, y + 5, 17,
+                 i == ed->palette_selected ? t->accent : t->text);
     }
 }
 
@@ -113,6 +267,61 @@ static int key_repeat_fire(int key, double first_delay, double rate) {
     return 0;
 }
 
+static Rectangle ide_menu_button_bounds(int index) {
+    const float width = 88.0f;
+    const float gap = 6.0f;
+    return (Rectangle){ 10.0f + (width + gap)*(float)index,
+        4.0f, width, (float)MENU_H - 8.0f };
+}
+
+typedef struct {
+    Rectangle menu;
+    Rectangle sidebar;
+    Rectangle tabbar;
+    Rectangle panes;
+    Rectangle editor;
+    Rectangle output;
+    Rectangle status;
+} IdeLayout;
+
+static IdeLayout ide_layout(const Editor *ed, int width, int height) {
+    IdeLayout layout;
+    float w = (float)width;
+    float h = (float)height;
+    float sidebar_width = ed->sidebar_visible ? (float)ed->sidebar_width : 0.0f;
+    float body_height = fmaxf(0.0f, h - MENU_H - STATUS_H);
+    float output_height = 0.0f;
+    float right_x;
+    float right_width;
+
+    if (ed->sidebar_visible) {
+        sidebar_width = fmaxf(180.0f, sidebar_width);
+        sidebar_width = fminf(sidebar_width, fmaxf(180.0f, w - 400.0f));
+    }
+    right_x = sidebar_width;
+    right_width = fmaxf(0.0f, w - right_x);
+    if (ed->output_visible) {
+        output_height = fminf(220.0f, fmaxf(112.0f, h*0.22f));
+        output_height = fminf(output_height,
+                              fmaxf(0.0f, body_height - TAB_H - 190.0f));
+    }
+
+    layout.menu = (Rectangle){ 0.0f, 0.0f, w, (float)MENU_H };
+    layout.sidebar = (Rectangle){ 0.0f, (float)MENU_H, sidebar_width,
+                                   body_height };
+    layout.tabbar = (Rectangle){ right_x, (float)MENU_H, right_width,
+                                  (float)TAB_H };
+    layout.panes = (Rectangle){ right_x, (float)MENU_H, right_width,
+                                  fmaxf(0.0f, body_height - output_height) };
+    layout.editor = (Rectangle){ right_x, (float)MENU_H + TAB_H + 6.0f,
+        right_width, fmaxf(0.0f, layout.panes.height - TAB_H - 6.0f) };
+    layout.output = (Rectangle){ right_x, h - STATUS_H - output_height,
+                                  right_width, output_height };
+    layout.status = (Rectangle){ 0.0f, h - STATUS_H, w,
+                                  (float)STATUS_H };
+    return layout;
+}
+
 /* Tek bir ok-tuÅŸu adÄ±mÄ±. Åift'siz bir ok tuÅŸu seÃ§im varken basÄ±lÄ±rsa imleÃ§
    seÃ§imin yakÄ±n kenarÄ±na toplanÄ±r (editor_collapse_selection); bÃ¶ylece geride
    hayalet secim kalmaz, sonraki Delete/Backspace yanlis araligini silmez
@@ -144,7 +353,12 @@ static int split_right_pane_clicked(Rectangle right_box, Rectangle left_box) {
 
 static void draw_pane_tabbar(Editor *ed, Rectangle bar_rect, int pane, const GclIdeTheme *t, int font_sz, int blocked) {
     Rectangle plus = { bar_rect.x + bar_rect.width - 28.0f, bar_rect.y + 2, 24, (float)(TAB_H - 4) };
-    DrawText("+", (int)(plus.x + 6), (int)(plus.y + 6), font_sz, t->text);
+    float usable_w = fmaxf(0.0f, bar_rect.width - 38.0f);
+    int tab_font = font_sz - 2;
+    if (tab_font > 18) tab_font = 18;
+    DrawRectangleRec(plus, t->panel_bg);
+    DrawRectangleLinesEx(plus, 1.0f, t->gutter);
+    ui_draw_centered_label(plus, "+", t, font_sz, t->text);
     if (CheckCollisionPointRec(GetMousePosition(), plus) && IsMouseButtonPressed(MOUSE_BUTTON_LEFT) && !blocked) {
         if (pane == 0) {
             tab_add_pane(ed, 0, NULL);
@@ -168,10 +382,9 @@ static void draw_pane_tabbar(Editor *ed, Rectangle bar_rect, int pane, const Gcl
     float content_w = 0.0f;
     for (int i = 0; i < pane_count; i++) {
         const char *name = pane_tabs[i].path ? path_basename(pane_tabs[i].path) : "untitled";
-        content_w += (float)(MeasureText(name, font_sz - 2) + 36) + 4.0f;
+        content_w += (float)(MeasureText(name, tab_font) + 36) + 4.0f;
     }
 
-    float usable_w = bar_rect.width - 42.0f;
     float max_scroll = 0.0f;
     if (content_w > usable_w) max_scroll = content_w - usable_w;
     if (scroll > max_scroll) scroll = max_scroll;
@@ -187,22 +400,27 @@ static void draw_pane_tabbar(Editor *ed, Rectangle bar_rect, int pane, const Gcl
     int active_idx = editor_pane_tab_index(ed, pane);
     if (active_idx < 0 || active_idx >= pane_count) active_idx = 0;
 
-    BeginScissorMode((int)bar_rect.x, (int)bar_rect.y, (int)bar_rect.width, (int)bar_rect.height);
+    BeginScissorMode((int)bar_rect.x, (int)bar_rect.y, (int)usable_w, (int)bar_rect.height);
     for (int i = 0; i < pane_count; i++) {
         const char *name = pane_tabs[i].path ? path_basename(pane_tabs[i].path) : "untitled";
-        int tw = MeasureText(name, font_sz - 2) + 36;
+        int tw = MeasureText(name, tab_font) + 36;
         Rectangle tr = { tx, bar_rect.y + 2, (float)tw, (float)(TAB_H - 4) };
         bool active = (i == active_idx);
 
-        if (tr.x + tr.width > bar_rect.x - 4.0f && tr.x < bar_rect.x + bar_rect.width) {
+        Rectangle tab_clip = { bar_rect.x, bar_rect.y, usable_w, bar_rect.height };
+        if (tr.x + tr.width > bar_rect.x && tr.x < bar_rect.x + usable_w) {
             DrawRectangleRec(tr, active ? t->panel_bg : t->menu_bg);
             DrawRectangleLinesEx(tr, 1, active ? t->accent : t->gutter);
-            DrawText(name, (int)(tx + 8), (int)(bar_rect.y + 6), font_sz - 2, active ? t->text : t->gutter);
+            Rectangle label_bounds = { tx + 4.0f, tr.y + 2.0f,
+                fmaxf(0.0f, tr.width - 28.0f), tr.height - 4.0f };
+            ui_draw_centered_label(label_bounds, name, t, tab_font,
+                                   active ? t->text : t->gutter);
         }
 
         Rectangle close = { tx + tw - 20, bar_rect.y + 6, 14, 14 };
-        if (CheckCollisionPointRec(GetMousePosition(), close)) {
-            DrawText("x", (int)(close.x + 2), (int)(close.y), font_sz - 2, t->error);
+        if (CheckCollisionPointRec(GetMousePosition(), close) &&
+            CheckCollisionPointRec(GetMousePosition(), tab_clip)) {
+            ui_draw_centered_label(close, "x", t, tab_font, t->error);
             if (IsMouseButtonPressed(MOUSE_BUTTON_LEFT) && !blocked) {
                 if (i == active_idx) {
                     if (pane == 0) ed->split_left_tab = -1; else ed->split_right_tab = -1;
@@ -217,7 +435,9 @@ static void draw_pane_tabbar(Editor *ed, Rectangle bar_rect, int pane, const Gcl
             }
         }
 
-        if (CheckCollisionPointRec(GetMousePosition(), tr) && !blocked && (IsMouseButtonPressed(MOUSE_BUTTON_LEFT) || IsMouseButtonPressed(MOUSE_BUTTON_RIGHT))) {
+        if (CheckCollisionPointRec(GetMousePosition(), tr) &&
+            CheckCollisionPointRec(GetMousePosition(), tab_clip) && !blocked &&
+            (IsMouseButtonPressed(MOUSE_BUTTON_LEFT) || IsMouseButtonPressed(MOUSE_BUTTON_RIGHT))) {
             if (!CheckCollisionPointRec(GetMousePosition(), close)) {
                 if (pane == 0) {
                     ed->split_left_tab = i;
@@ -280,7 +500,7 @@ static void draw_single_editor_pane(Editor *ed, Rectangle editor_rect, const Gcl
         if (ccur_off > sizeof(ccur_pre) - 1) ccur_off = sizeof(ccur_pre) - 1;
         memcpy(ccur_pre, ccur_txt, ccur_off); ccur_pre[ccur_off] = '\0';
         size_t ccol_t = (size_t)gcl_text_cells(ccur_pre, 0);
-        int view_chars = ((int)editor_rect.width - GUTTER_W - 8) / cw;
+        int view_chars = ((int)editor_rect.width - GUTTER_W - 18) / cw;
         if (view_chars < 1) view_chars = 1;
         if ((int)ccol_t < (int)b->scroll_x) b->scroll_x = ccol_t;
         else if ((int)ccol_t >= (int)b->scroll_x + view_chars) b->scroll_x = (int)ccol_t - view_chars + 1;
@@ -302,7 +522,9 @@ static void draw_single_editor_pane(Editor *ed, Rectangle editor_rect, const Gcl
     size_t total_lines = gcl_ide_buffer_line_count(b);
     size_t vis = (size_t)((editor_rect.height - 8) / LINE_H);
     if (vis < 1) vis = 1;
-    BeginScissorMode((int)editor_rect.x, (int)editor_rect.y, (int)editor_rect.width, (int)editor_rect.height);
+    BeginScissorMode((int)editor_rect.x, (int)editor_rect.y,
+        (int)fmaxf(0.0f, editor_rect.width - 9.0f),
+        (int)editor_rect.height);
     size_t cur_line = gcl_ide_buffer_line_of_cursor(b);
     if (cur_line >= b->scroll_y) {
         int ly = (int)editor_rect.y + 4 + (int)(cur_line - b->scroll_y) * LINE_H;
@@ -358,8 +580,6 @@ static void draw_single_editor_pane(Editor *ed, Rectangle editor_rect, const Gcl
                 size_t tl = 0;
                 const char *ext = b->path ? strrchr(b->path, '.') : NULL;
                 const char *hl_lang = "gcl";
-                if (ext && strcmp(ext, ".py") == 0) hl_lang = "python";
-                else if (ext && strcmp(ext, ".lua") == 0) hl_lang = "lua";
                 int tt = gcl_token_type(linebuf, l, pos, &tl, hl_lang);
                 if (tl == 0) tl = 1;
                 if (tl > l - pos) tl = l - pos;
@@ -396,8 +616,19 @@ static void draw_single_editor_pane(Editor *ed, Rectangle editor_rect, const Gcl
     }
     EndScissorMode();
     if (!blocked) {
+        float scroll_value = (float)b->scroll_y;
+        Rectangle track = { editor_rect.x + editor_rect.width - 8.0f,
+            editor_rect.y + 4.0f, 6.0f,
+            fmaxf(0.0f, editor_rect.height - 8.0f) };
+        ui_vertical_scrollbar(track, (float)total_lines, (float)vis,
+            &scroll_value, &ed->editor_scroll_dragging[pane], 0, t);
+        b->scroll_y = (size_t)roundf(scroll_value);
+    }
+    if (!blocked) {
         Vector2 mp = GetMousePosition();
-        Rectangle inner = { editor_rect.x + GUTTER_W, editor_rect.y + 4, editor_rect.width - GUTTER_W, editor_rect.height - 8 };
+        Rectangle inner = { editor_rect.x + GUTTER_W, editor_rect.y + 4,
+            fmaxf(0.0f, editor_rect.width - GUTTER_W - 10.0f),
+            editor_rect.height - 8 };
         if (CheckCollisionPointRec(mp, inner)) {
             if (IsMouseButtonPressed(MOUSE_BUTTON_LEFT)) {
                 int line = (int)(b->scroll_y + (int)((mp.y - inner.y) / LINE_H));
@@ -480,10 +711,6 @@ int gcl_ide_run(const char *path) {
     ed.project_name_input[0] = '\0';
     ed.text_caret_projname = 0;
     ed.text_sel_projname = 0;
-    ed.new_project_open_lua = 1;
-    ed.new_project_open_luaraylib = 1;
-    ed.new_project_open_python = 1;
-    ed.new_project_open_pyraylib = 1;
     ed.nav_repeat_key = 0;
     ed.nav_repeat_time = 0.0;
     ed.last_cursor[0] = 0;
@@ -585,6 +812,7 @@ int gcl_ide_run(const char *path) {
 
     InitWindow(1200, 760, "GCL IDE");
     SetWindowState(FLAG_WINDOW_RESIZABLE);
+    SetWindowMinSize(960, 640);
     SetTargetFPS(60);
     SetExitKey(KEY_NULL); // disable default ESC exit
 
@@ -600,19 +828,14 @@ int gcl_ide_run(const char *path) {
     }
     ensure_placeholder_textures();
 
-    /* GNU FreeFont - FreeMono.ttf (monospace, SIL OFL 1.1 license).
-       Embedded as a byte array; LoadFontFromMemory eliminates the file path problem
-       at its root. Texture filter BILINEAR: on zoom out (16px->8px) text is drawn
-       smooth (antialiased) instead of pixelated. The default POINT filter looks
-       terrible at small sizes. */
+    /* Roboto Regular is bundled (Apache-2.0) and embedded so UI rendering does
+       not depend on the user's installed fonts or current working directory. */
     {
-        /* The font texture is generated at HIGH resolution (48px); when scaled to
-           8-32px via DrawTextEx(fontSize), the BILINEAR filter makes it smooth on
-           zoom out and sharp on zoom in. Scaling down to a small (16px) texture
-           would increase pixelation. */
-        int tf = 48;
-        Font f = LoadFontFromMemory(".ttf", gcl_embed_freemono_ttf,
-                                    (int)gcl_embed_freemono_ttf_size, tf, NULL, 0);
+        int glyph_count = 0;
+        int *glyphs = gcl_ui_font_codepoints(&glyph_count);
+        Font f = LoadFontFromMemory(".ttf", gcl_embed_ui_font_ttf,
+                                    (int)gcl_embed_ui_font_ttf_size, 48,
+                                    glyphs, glyph_count);
         if (f.texture.id > 0) {
             SetTextureFilter(f.texture, TEXTURE_FILTER_BILINEAR);
             g_font = f;
@@ -706,27 +929,28 @@ int gcl_ide_run(const char *path) {
         bool shift = IsKeyDown(KEY_LEFT_SHIFT) || IsKeyDown(KEY_RIGHT_SHIFT);
         bool ctrl = IsKeyDown(KEY_LEFT_CONTROL) || IsKeyDown(KEY_RIGHT_CONTROL);
 
+        IdeLayout layout = ide_layout(&ed, w, h);
         int content_top = MENU_H;
-        Rectangle menu_rect = { 0, 0, (float)w, MENU_H };
-        Rectangle sidebar_rect = { 0, (float)content_top, (float)ed.sidebar_width, (float)(h - content_top - STATUS_H) };
-        float right_x = ed.sidebar_visible ? (float)ed.sidebar_width : 0;
-        float right_w = (float)w - right_x;
-        Rectangle tabbar_rect = { right_x, (float)content_top, right_w, TAB_H };
-        int output_h = ed.output_visible ? 160 : 0;
-        /* panes_rect = the whole editor region. The split layout divides THIS rect into two
-           panes, and every pane carries its own tab strip inside its own box.
-           editor_rect = the code area of the single (non-split) editor, positioned BELOW the
-           single tab strip. Previously editor_rect started at content_top, i.e. exactly
-           underneath tabbar_rect, so draw_single_editor_pane() painted the pane over the tab
-           strip and every tab was invisible until the user enabled split view
-           (todo issue #1). Geometry now matches the split pane layout: TAB_H + 6. */
-        Rectangle panes_rect = { right_x, (float)content_top, right_w, (float)(h - content_top - STATUS_H - output_h) };
-        Rectangle editor_rect = { panes_rect.x, panes_rect.y + (float)TAB_H + 6.0f,
-                                  panes_rect.width, panes_rect.height - (float)TAB_H - 6.0f };
-        Rectangle output_rect = { right_x, (float)(h - STATUS_H - output_h), right_w, (float)output_h };
-        Rectangle status_rect = { 0, (float)(h - STATUS_H), (float)w, STATUS_H };
+        Rectangle menu_rect = layout.menu;
+        Rectangle sidebar_rect = layout.sidebar;
+        Rectangle tabbar_rect = layout.tabbar;
+        Rectangle panes_rect = layout.panes;
+        Rectangle editor_rect = layout.editor;
+        Rectangle output_rect = layout.output;
+        Rectangle status_rect = layout.status;
 
-        bool blocked = ed.settings_open || ed.name_dialog_open || ed.folder_picker_open || ed.project_dialog_open || ed.about || ed.menu_open || ed.help_open || ed.warning_open;
+        if (ctrl && IsKeyPressed(KEY_R) && !ed.settings_open &&
+            !ed.name_dialog_open && !ed.folder_picker_open && !ed.project_dialog_open &&
+            !ed.about && !ed.help_open && !ed.warning_open) {
+            ed.palette_open = !ed.palette_open;
+            ed.palette_selected = 0;
+            ed.palette_input[0] = 0;
+            ed.palette_caret = ed.palette_anchor = 0;
+            while (GetCharPressed() != 0) { }
+            ed.menu_open = 0;
+        }
+
+        bool blocked = ed.palette_open || ed.settings_open || ed.name_dialog_open || ed.folder_picker_open || ed.project_dialog_open || ed.about || ed.menu_open || ed.help_open || ed.warning_open;
 
         /* sidebar resizing (draggable from the right edge) */
         if (ed.sidebar_visible && !blocked) {
@@ -734,8 +958,8 @@ int gcl_ide_run(const char *path) {
             Rectangle handle = { (float)(ed.sidebar_width - 4), (float)content_top, 8, (float)(h - content_top - STATUS_H) };
             if (CheckCollisionPointRec(mp, handle) && IsMouseButtonDown(MOUSE_BUTTON_LEFT)) {
                 ed.sidebar_width = (int)mp.x;
-                if (ed.sidebar_width < 120) ed.sidebar_width = 120;
-                if (ed.sidebar_width > w / 2) ed.sidebar_width = w / 2;
+                if (ed.sidebar_width < 180) ed.sidebar_width = 180;
+                if (ed.sidebar_width > w - 400) ed.sidebar_width = w - 400;
             }
         }
 
@@ -752,6 +976,9 @@ int gcl_ide_run(const char *path) {
         Rectangle split_left_rect = { 0, 0, 0, 0 };
         Rectangle split_right_rect = { 0, 0, 0, 0 };
         bool mouse_over_split_tabbar = false;
+        if (!ed.split_enabled)
+            mouse_over_split_tabbar =
+                CheckCollisionPointRec(GetMousePosition(), tabbar_rect);
         if (ed.split_enabled) {
             editor_ensure_valid_split_focus(&ed);
             float left_w = panes_rect.width * ed.split_ratio;
@@ -773,7 +1000,9 @@ int gcl_ide_run(const char *path) {
         }
 
         ed.edited_this_frame = 0;
-        if (ed.settings_open && !ed.about) {
+        if (ed.palette_open) {
+            palette_input(&ed, w);
+        } else if (ed.settings_open && !ed.about) {
             gcl_settings_panel_input(&ed, ctrl);
         } else if (ed.name_dialog_open) {
             if (ed.active_textbox == 1) textbox_process(ed.name_dialog_input, sizeof(ed.name_dialog_input), &ed.text_caret_name, &ed.text_sel_name);
@@ -823,8 +1052,23 @@ int gcl_ide_run(const char *path) {
                    In split mode, wheel over the tab strip belongs to the tabbar, not the active code editor. */
                 float mw = GetMouseWheelMove();
                 if (mw != 0) {
-                    if (ed.split_enabled && mouse_over_split_tabbar) {
+                    if (mouse_over_split_tabbar) {
                         /* tab bar handles its own wheel scrolling; editor scroll is intentionally skipped */
+                    } else if (ed.sidebar_visible &&
+                               CheckCollisionPointRec(GetMousePosition(), sidebar_rect)) {
+                        Rectangle tree_area = { sidebar_rect.x + 4.0f,
+                            sidebar_rect.y + 32.0f,
+                            fmaxf(0.0f, sidebar_rect.width - 18.0f),
+                            fmaxf(0.0f, sidebar_rect.height - 40.0f) };
+                        if (CheckCollisionPointRec(GetMousePosition(), tree_area)) {
+                            float item_h = fmaxf(24.0f, (float)font_sz + 8.0f);
+                            float max_tree_scroll = fmaxf(0.0f,
+                                (float)ed.tree.count*item_h - tree_area.height);
+                            ed.tree_scroll -= mw * item_h * 3.0f;
+                            if (ed.tree_scroll < 0.0f) ed.tree_scroll = 0.0f;
+                            if (ed.tree_scroll > max_tree_scroll)
+                                ed.tree_scroll = max_tree_scroll;
+                        }
                     } else if (ed.output_visible && CheckCollisionPointRec(GetMousePosition(), output_rect)) {
                         int out_line_h = ed.editor_font + 2;
                         int out_vis = (int)((output_rect.height - 28) / out_line_h);
@@ -979,8 +1223,8 @@ int gcl_ide_run(const char *path) {
                 }
             }
 
-            /* Run: F5 or Ctrl+R */
-            if (IsKeyPressed(KEY_F5) || (ctrl && IsKeyPressed(KEY_R))) editor_run_program(&ed);
+            /* Run remains available on F5; Ctrl+R opens the command palette. */
+            if (IsKeyPressed(KEY_F5)) editor_run_program(&ed);
 
             /* Undo: Ctrl+Z  Redo: Ctrl+Y */
             if (ctrl && IsKeyPressed(KEY_Z)) gcl_ide_buffer_undo(&CUR);
@@ -1029,7 +1273,7 @@ int gcl_ide_run(const char *path) {
 
             if (editor_active_pane_has_tab(&ed) && !(ed.completion_visible && (ed.completion_count > 0 || ed.completion_no_match))) {
                 if (IsKeyPressed(KEY_ENTER) || IsKeyPressed(KEY_KP_ENTER)) {
-                    /* New line + automatic block indentation (Python/GCL):
+                    /* New line + automatic block indentation (GCL):
                        after a line ending with ':' one indent unit is added. */
                     editor_insert_newline_autoindent(&ed);
                     if (ed.typewriter) editor_typewriter_sound(&ed, 1); /* Enter: strong thud */
@@ -1180,26 +1424,30 @@ int gcl_ide_run(const char *path) {
             rlTranslatef(ed.shake_x, ed.shake_y, 0.0f);
         }
 
-        /* menu bar */
+        /* Menu bar: fixed-size centered controls share one measured layout. */
         DrawRectangleRec(menu_rect, t.menu_bg);
         {
-            float mx0 = 8;
             for (int i = 0; g_menu_titles[i]; i++) {
-                int tw = MeasureText(g_menu_titles[i], font_sz);
-                Rectangle r = { mx0, 2, (float)(tw + 16), (float)(MENU_H - 4) };
+                Rectangle r = ide_menu_button_bounds(i);
                 bool hover = CheckCollisionPointRec(GetMousePosition(), r);
-                DrawText(g_menu_titles[i], (int)(mx0 + 8), 6, font_sz,
-                         (hover || ed.menu_open == i + 1) ? t.accent : t.text);
+                bool selected = ed.menu_open == i + 1;
+                DrawRectangleRec(r, selected ? t.selection :
+                    hover ? t.panel_bg : t.menu_bg);
+                DrawRectangleLinesEx(r, 1.0f,
+                    selected || hover ? t.accent : t.gutter);
+                ui_draw_centered_label(r, g_menu_titles[i], &t, font_sz,
+                                       hover || selected ? WHITE : t.text);
                 if (hover && IsMouseButtonPressed(MOUSE_BUTTON_LEFT) && !ed.settings_open && !ed.name_dialog_open && !ed.folder_picker_open && !ed.about) {
                     ed.menu_open = (ed.menu_open == i + 1) ? 0 : (i + 1);
                 }
-                mx0 += tw + 20;
             }
             /* project name top-right */
             if (ed.current_project[0]) {
                 const char *pname = path_basename(ed.current_project);
-                int pw = MeasureText(pname, font_sz);
-                DrawText(pname, w - pw - 12, 6, font_sz, t.text);
+                Rectangle project_label = { 410.0f, 4.0f,
+                    fmaxf(0.0f, (float)w - 422.0f), (float)MENU_H - 8.0f };
+                ui_draw_centered_label(project_label, pname, &t,
+                                       font_sz > 14 ? 14 : font_sz, t.text);
             }
         }
 
@@ -1210,12 +1458,16 @@ int gcl_ide_run(const char *path) {
             DrawText(hdr, (int)(sidebar_rect.x + 8), (int)(sidebar_rect.y + 6), font_sz, t.accent);
             DrawRectangle((int)sidebar_rect.x, (int)(sidebar_rect.y + 28), (int)sidebar_rect.width, 1, t.accent);
 
-            int item_h = 18;
-            Rectangle list_rect = { sidebar_rect.x + 4, sidebar_rect.y + 32, sidebar_rect.width - 8, sidebar_rect.height - 40 };
+            int item_h = font_sz + 8;
+            if (item_h < 24) item_h = 24;
+            Rectangle list_rect = { sidebar_rect.x + 4, sidebar_rect.y + 32,
+                fmaxf(0.0f, sidebar_rect.width - 18.0f),
+                fmaxf(0.0f, sidebar_rect.height - 40.0f) };
             BeginScissorMode((int)list_rect.x, (int)list_rect.y, (int)list_rect.width, (int)list_rect.height);
             int total = ed.tree.count;
-            for (int i = ed.tree_scroll; i < total; i++) {
-                int y = (int)list_rect.y + (i - ed.tree_scroll) * item_h;
+            int first_row = (int)(ed.tree_scroll / (float)item_h);
+            for (int i = first_row; i < total; i++) {
+                int y = (int)list_rect.y + i * item_h - (int)ed.tree_scroll;
                 if (y + item_h > (int)(list_rect.y + list_rect.height)) break;
                 TreeNode *node = &ed.tree.nodes[i];
                 const char *bn = path_basename(node->path);
@@ -1231,13 +1483,31 @@ int gcl_ide_run(const char *path) {
                 }
             }
             EndScissorMode();
+            {
+                float scroll_value = ed.tree_scroll;
+                Rectangle tree_scrollbar = {
+                    sidebar_rect.x + sidebar_rect.width - 10.0f,
+                    list_rect.y, 6.0f, list_rect.height
+                };
+                if (!blocked)
+                    ui_vertical_scrollbar(tree_scrollbar,
+                        (float)ed.tree.count*(float)item_h, list_rect.height,
+                        &scroll_value, &ed.tree_scroll_dragging, 0, &t);
+                ed.tree_scroll = scroll_value;
+                if (ed.tree_scroll < 0.0f) ed.tree_scroll = 0.0f;
+                if (ed.tree_scroll > fmaxf(0.0f,
+                        (float)ed.tree.count*(float)item_h-list_rect.height))
+                    ed.tree_scroll = fmaxf(0.0f,
+                        (float)ed.tree.count*(float)item_h-list_rect.height);
+            }
 
             /* tree click handling - does not run while the context menu is open */
             if (!blocked && !ed.ctx_open) {
                 if (IsMouseButtonPressed(MOUSE_BUTTON_LEFT) || IsMouseButtonPressed(MOUSE_BUTTON_RIGHT)) {
                     Vector2 mp = GetMousePosition();
                     if (CheckCollisionPointRec(mp, list_rect)) {
-                        int row = ed.tree_scroll + (int)((mp.y - list_rect.y) / item_h);
+                        int row = (int)((ed.tree_scroll + mp.y - list_rect.y) /
+                                        (float)item_h);
                         if (row >= 0 && row < total) {
                             ed.tree_selected = row;
                             TreeNode *node = &ed.tree.nodes[row];
@@ -1334,27 +1604,65 @@ int gcl_ide_run(const char *path) {
         } else {
             DrawRectangleRec(tabbar_rect, t.menu_bg);
             if (!ed.menu_open && !blocked) {
-                float tx = tabbar_rect.x + 6;
-                for (int i = 0; i < ed.tab_count; i++) {
+                Rectangle plus = { tabbar_rect.x + tabbar_rect.width - 30.0f,
+                    tabbar_rect.y + 2.0f, 24.0f, (float)(TAB_H - 4) };
+                float usable_w = fmaxf(0.0f, tabbar_rect.width - 38.0f);
+                float content_w = 0.0f;
+                float max_scroll;
+                float tx;
+                int tab_font = font_sz - 2;
+                int i;
+                if (tab_font > 18) tab_font = 18;
+                for (i = 0; i < ed.tab_count; ++i) {
                     const char *name = ed.tabs[i].path ? path_basename(ed.tabs[i].path) : "untitled";
-                    int tw = MeasureText(name, font_sz - 2) + 36;
+                    content_w += (float)(MeasureText(name, tab_font) + 36) + 4.0f;
+                }
+                max_scroll = fmaxf(0.0f, content_w - usable_w);
+                if (ed.main_tab_scroll > max_scroll) ed.main_tab_scroll = max_scroll;
+                if (ed.main_tab_scroll < 0.0f) ed.main_tab_scroll = 0.0f;
+                if (CheckCollisionPointRec(GetMousePosition(), tabbar_rect) && !blocked) {
+                    float wheel = GetMouseWheelMove();
+                    if (wheel != 0.0f) {
+                        ed.main_tab_scroll -= wheel * 30.0f;
+                        if (ed.main_tab_scroll < 0.0f) ed.main_tab_scroll = 0.0f;
+                        if (ed.main_tab_scroll > max_scroll) ed.main_tab_scroll = max_scroll;
+                    }
+                }
+                tx = tabbar_rect.x + 6.0f - ed.main_tab_scroll;
+                BeginScissorMode((int)tabbar_rect.x, (int)tabbar_rect.y,
+                                 (int)usable_w, (int)tabbar_rect.height);
+                for (i = 0; i < ed.tab_count; ++i) {
+                    const char *name = ed.tabs[i].path ? path_basename(ed.tabs[i].path) : "untitled";
+                    int tw = MeasureText(name, tab_font) + 36;
                     Rectangle tr = { tx, tabbar_rect.y + 2, (float)tw, (float)(TAB_H - 4) };
+                    Rectangle clip = { tabbar_rect.x, tabbar_rect.y, usable_w, tabbar_rect.height };
                     bool active = (i == ed.active_tab);
-                    DrawRectangleRec(tr, active ? t.panel_bg : t.menu_bg);
-                    DrawRectangleLinesEx(tr, 1, active ? t.accent : t.gutter);
-                    DrawText(name, (int)(tx + 8), (int)(tabbar_rect.y + 6), font_sz - 2, active ? t.text : t.gutter);
+                    if (tr.x + tr.width > tabbar_rect.x && tr.x < tabbar_rect.x + usable_w) {
+                        DrawRectangleRec(tr, active ? t.panel_bg : t.menu_bg);
+                        DrawRectangleLinesEx(tr, 1, active ? t.accent : t.gutter);
+                        Rectangle label_bounds = { tx + 4.0f, tr.y + 2.0f,
+                            fmaxf(0.0f, tr.width - 28.0f), tr.height - 4.0f };
+                        ui_draw_centered_label(label_bounds, name, &t,
+                            tab_font, active ? t.text : t.gutter);
+                    }
                     Rectangle close = { tx + tw - 20, tabbar_rect.y + 6, 14, 14 };
-                    if (CheckCollisionPointRec(GetMousePosition(), close)) {
-                        DrawText("x", (int)(close.x + 2), (int)(close.y), font_sz - 2, t.error);
+                    if (CheckCollisionPointRec(GetMousePosition(), close) &&
+                        CheckCollisionPointRec(GetMousePosition(), clip)) {
+                        ui_draw_centered_label(close, "x", &t, tab_font,
+                                               t.error);
                         if (IsMouseButtonPressed(MOUSE_BUTTON_LEFT)) { tab_close(&ed, i); break; }
                     }
-                    if (CheckCollisionPointRec(GetMousePosition(), tr) && IsMouseButtonPressed(MOUSE_BUTTON_LEFT)) {
+                    if (CheckCollisionPointRec(GetMousePosition(), tr) &&
+                        CheckCollisionPointRec(GetMousePosition(), clip) &&
+                        IsMouseButtonPressed(MOUSE_BUTTON_LEFT)) {
                         if (!CheckCollisionPointRec(GetMousePosition(), close)) tab_activate(&ed, i);
                     }
                     tx += tw + 4;
                 }
-                Rectangle plus = { tx + 2, tabbar_rect.y + 2, 24, (float)(TAB_H - 4) };
-                DrawText("+", (int)(plus.x + 6), (int)(plus.y + 6), font_sz, t.text);
+                EndScissorMode();
+                DrawRectangleRec(plus, t.menu_bg);
+                DrawRectangleLinesEx(plus, 1.0f, t.gutter);
+                ui_draw_centered_label(plus, "+", &t, font_sz, t.text);
                 if (CheckCollisionPointRec(GetMousePosition(), plus) && IsMouseButtonPressed(MOUSE_BUTTON_LEFT)) tab_add(&ed, NULL);
             }
             draw_single_editor_pane(&ed, editor_rect, &t, blocked, ed.editor_font, 0);
@@ -1443,7 +1751,9 @@ int gcl_ide_run(const char *path) {
             DrawRectangleRec(output_rect, t.popup_bg);
             DrawRectangleLinesEx(output_rect, 1.0f, t.accent);
             DrawText("Output", (int)(output_rect.x + 8), (int)(output_rect.y + 4), font_sz - 2, t.accent);
-            BeginScissorMode((int)output_rect.x, (int)output_rect.y + 22, (int)output_rect.width, (int)output_rect.height - 22);
+            BeginScissorMode((int)output_rect.x, (int)output_rect.y + 22,
+                (int)fmaxf(0.0f, output_rect.width - 10.0f),
+                (int)output_rect.height - 22);
             int oy = (int)output_rect.y + 26;
             int line_h = font_sz + 2;
             int out_vis = (int)((output_rect.height - 28) / line_h);
@@ -1485,10 +1795,15 @@ int gcl_ide_run(const char *path) {
                 line_start = nl + 1;
             }
             EndScissorMode();
-            if (max_out > 0) {
-                float bar_h = (output_rect.height - 22) * ((float)out_vis / (float)total_out);
-                float bar_y = (output_rect.y + 22) + ((output_rect.height - 22) - bar_h) * ((float)(max_out - ed.output_scroll) / (float)max_out);
-                DrawRectangle((int)(output_rect.x + output_rect.width - 8), (int)bar_y, 6, (int)bar_h, t.gutter);
+            {
+                float output_scroll = (float)ed.output_scroll;
+                Rectangle track = { output_rect.x + output_rect.width - 8.0f,
+                    output_rect.y + 22.0f, 6.0f,
+                    fmaxf(0.0f, output_rect.height - 26.0f) };
+                ui_vertical_scrollbar(track, (float)total_out,
+                    (float)out_vis, &output_scroll,
+                    &ed.output_scroll_dragging, 1, &t);
+                ed.output_scroll = (int)roundf(output_scroll);
             }
         }
 
@@ -1507,14 +1822,22 @@ int gcl_ide_run(const char *path) {
         if (ed.menu_open) {
             int mi = ed.menu_open - 1;
             int n = menu_item_count(mi);
-            float menux = 8;
-            for (int i = 0; i < mi; i++) menux += MeasureText(g_menu_titles[i], font_sz) + 20;
-            int pw = 160;
+            Rectangle menu_anchor = ide_menu_button_bounds(mi);
+            float menux = menu_anchor.x;
+            int pw = 190;
             for (int i = 0; i < n; i++) {
-                int tw = MeasureText(g_menu_items[mi][i], font_sz) + 16;
+                int tw = MeasureText(g_menu_items[mi][i], font_sz) + 28;
                 if (tw > pw) pw = tw;
             }
-            Rectangle pr = { menux, (float)MENU_H, (float)pw, (float)(n * 26 + 4) };
+            if (pw > w - 16) pw = w - 16;
+            if (menux + (float)pw > (float)w - 8.0f)
+                menux = (float)w - (float)pw - 8.0f;
+            int item_height = font_sz + 14;
+            if (item_height < 34) item_height = 34;
+            Rectangle pr = { menux, (float)MENU_H, (float)pw,
+                (float)(n * item_height + 4) };
+            if (pr.y + pr.height > (float)h - STATUS_H)
+                pr.height = fmaxf(60.0f, (float)h - STATUS_H - pr.y);
             DrawRectangleRec(pr, t.popup_bg);
             DrawRectangleLinesEx(pr, 1, t.accent);
             if (IsMouseButtonPressed(MOUSE_BUTTON_LEFT)) {
@@ -1522,15 +1845,18 @@ int gcl_ide_run(const char *path) {
                 if (mp.y > MENU_H && !CheckCollisionPointRec(mp, pr)) ed.menu_open = 0;
             }
             for (int i = 0; i < n; i++) {
-                int y = (int)pr.y + 2 + i * 26;
-                Rectangle it = { pr.x + 2, (float)y, pr.width - 4, 26 };
+                int y = (int)pr.y + 2 + i * item_height;
+                Rectangle it = { pr.x + 2, (float)y, pr.width - 4,
+                                 (float)item_height };
                 bool hover = CheckCollisionPointRec(GetMousePosition(), it);
                 const char *label = g_menu_items[mi][i];
                 if (mi == 1 && i == 2) {
                     label = ed.split_enabled ? "Split Off" : "Split On";
                 }
                 if (hover) DrawRectangleRec(it, t.selection);
-                DrawText(label, (int)(it.x + 8), (int)(it.y + 4), font_sz, hover ? WHITE : t.text);
+                DrawText(label, (int)(it.x + 12),
+                    (int)(it.y + (it.height - font_sz)*0.5f), font_sz,
+                    hover ? WHITE : t.text);
                 if (hover && IsMouseButtonPressed(MOUSE_BUTTON_LEFT)) {
                     MenuAction a = g_menu_actions[mi][i];
                     ed.menu_open = 0;
@@ -1613,6 +1939,7 @@ int gcl_ide_run(const char *path) {
                 ed.quit = 1;
             }
         }
+        if (ed.palette_open) palette_draw(&ed, w, &t);
         EndDrawing();
     }
 

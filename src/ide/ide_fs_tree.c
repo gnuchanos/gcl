@@ -592,8 +592,6 @@ int is_supported_ext(const char *name) {
         ".gcsf", ".gclib", ".gcdl", ".gc", ".gcsettings", ".gcdata",
         /* C family */
         ".c", ".h", ".cc", ".cpp", ".cxx", ".hpp", ".hxx",
-        /* Lua / Python */
-        ".lua", ".py", ".pyw",
         /* Web */
         ".html", ".htm", ".css", ".scss", ".less", ".js", ".jsx", ".ts", ".tsx",
         ".json", ".xml", ".yaml", ".yml", ".toml",

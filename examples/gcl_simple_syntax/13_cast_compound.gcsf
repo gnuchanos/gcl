@@ -1,0 +1,15 @@
+#native <Stdio>
+
+int main() {
+    int whole = (int)7.9;
+    int value = 10;
+
+    value += 5;
+    value -= 2;
+    value *= 3;
+    value /= 2;
+
+    Stdio.printf("whole: {} value: {}\n", whole, value);
+
+    return 0;
+}

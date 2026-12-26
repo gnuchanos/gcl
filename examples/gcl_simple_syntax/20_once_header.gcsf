@@ -1,0 +1,7 @@
+#pragma once
+
+#define HEADER_VALUE 42
+
+typedef struct {
+    int value;
+} HeaderValue;

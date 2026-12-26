@@ -30,6 +30,7 @@ typedef struct {
     int count;
     int pos;
     int err;
+    unsigned depth;
     char *msg;            /* legacy flat message (the FIRST error) */
     GclDiagList *diags;   /* rich sink; may be NULL */
 } Parser;
@@ -332,7 +333,28 @@ static char *cast_type_name(GclToken *first, GclToken *last) {
     return strdup(buf);
 }
 
+/* Bound recursive descent before it can exhaust the C stack on malformed
+   input. The same budget covers expressions and nested statements. */
+#define GCL_PARSE_DEPTH_LIMIT 256
+
+static int enter_parse(Parser *p) {
+    if (p->depth >= GCL_PARSE_DEPTH_LIMIT) {
+        set_err(p, "maximum parser nesting depth exceeded");
+        return 0;
+    }
+    p->depth++;
+    return 1;
+}
+
+static GclExpr *parse_primary_raw(Parser *p);
 static GclExpr *parse_primary(Parser *p) {
+    if (!enter_parse(p)) return NULL;
+    GclExpr *e = parse_primary_raw(p);
+    p->depth--;
+    return e;
+}
+
+static GclExpr *parse_primary_raw(Parser *p) {
     GclToken *t = peek(p);
     /* B10 — prefix ++i / --i. Eskiden YALNIZCA postfix tanınıyordu; `int j = ++i;`
        veya `while (++m < 3)` "expected expression" hatası veriyordu. Prefix
@@ -358,9 +380,6 @@ static GclExpr *parse_primary(Parser *p) {
         if (e) { e->num = t->num; stamp_expr(e, t); }
         /* keep original token lexeme for large integer printing */
         if (e) e->str = tok_str(t);
-        if (t->len >= 2 && t->lexeme[0] == '0' && (t->lexeme[1] == 'x' || t->lexeme[1] == 'X')) {
-            e->num = (double)strtoll(t->lexeme, NULL, 16);
-        }
         return e;
     }
     if (t->type == TOK_STRING) {
@@ -424,9 +443,15 @@ static GclExpr *parse_primary(Parser *p) {
             advance(p);
         }
         GclExpr *e = new_expr(AST_EXPR_VAR);
-        if (e) e->name = name;
-        /* chained member/array access: support x.y, x[i], and combinations like x[i].y */
+        if (e) { e->name = name; stamp_expr(e, t); }
+        /* Bound the depth of the resulting left-linked AST as well. */
+        unsigned postfix_count = 0;
         for (;;) {
+            if ((check(p, TOK_DOT) || check(p, TOK_LBRACKET)) &&
+                ++postfix_count > GCL_PARSE_DEPTH_LIMIT) {
+                set_err(p, "maximum postfix chain depth exceeded");
+                break;
+            }
             if (match(p, TOK_DOT)) {
         GclToken *mt = peek(p);
                 if (mt->type != TOK_IDENT && mt->type != TOK_KEYWORD) {
@@ -435,15 +460,15 @@ static GclExpr *parse_primary(Parser *p) {
                     snprintf(b, sizeof(b),
                              "expected member name after '.' at %d:%d (got '%.*s' — write e.g. Module.member)",
                              dot->line, dot->col, (int)mt->len, mt->lexeme);
-                    if (!p->err) { p->msg = strdup(b); p->err = 1; }
-                    free(name);
-                    return e;
+                    set_err(p, b);
+                    return e;  /* e owns name */
                 }
                 advance(p);
                 GclExpr *m = new_expr(AST_EXPR_MEMBER);
                 if (m) {
                     m->left = e;
                     m->member_name = tok_str(mt);
+                    stamp_expr_from(m, e);
                 }
                 e = m;
                 continue;
@@ -465,7 +490,16 @@ static GclExpr *parse_primary(Parser *p) {
         /* call x(...) */
         if (match(p, TOK_LPAREN)) {
             GclExpr *call = new_expr(AST_EXPR_CALL);
-            if (call) call->left = e;
+            if (!call) {
+                set_err(p, "out of memory while creating call");
+                return e;
+            }
+            if (call) {
+                call->left = e;
+                /* Calls inherit the source start from their callee. Without
+                   this stamp native/runtime failures had no GCL line/column. */
+                stamp_expr_from(call, e);
+            }
             int cap = 0;
             if (!check(p, TOK_RPAREN)) {
                 for (;;) {
@@ -768,6 +802,7 @@ static GclTokenType op_alias_lookup(const char *name) {
 static GclExpr *parse_expr_binary(Parser *p, int min_prec) {
     GclExpr *left = parse_primary(p);
     if (!left || p->err) return left;
+    unsigned chain_length = 0;
     for (;;) {
         GclToken *t = peek(p);
         int prec = binop_prec(t->type);
@@ -787,13 +822,17 @@ static GclExpr *parse_expr_binary(Parser *p, int min_prec) {
             free(alias_name);
             if (resolved_op != TOK_EOF) {
                 prec = binop_prec(resolved_op);
-                t = &(GclToken){.type = resolved_op, .lexeme = "", .len = 0, .line = 0, .col = 0};
+
             }
         }
         
         if (prec < min_prec) break;
+        if (++chain_length > GCL_PARSE_DEPTH_LIMIT) {
+            set_err(p, "maximum binary expression depth exceeded");
+            break;
+        }
         advance(p);
-        GclBinOp bop = to_binop(t->type);
+        GclBinOp bop = to_binop(resolved_op != TOK_EOF ? resolved_op : t->type);
         GclExpr *right = parse_expr_binary(p, prec + 1);
         GclExpr *e = new_expr(AST_EXPR_BINOP);
         if (e) { e->left = left; e->right = right; e->op = bop; }
@@ -839,7 +878,15 @@ static GclExpr *clone_expr(const GclExpr *e) {
 }
 
 /* assignment: a = expr, a += b, ... */
+static GclExpr *parse_assign_raw(Parser *p);
 static GclExpr *parse_assign(Parser *p) {
+    if (!enter_parse(p)) return NULL;
+    GclExpr *e = parse_assign_raw(p);
+    p->depth--;
+    return e;
+}
+
+static GclExpr *parse_assign_raw(Parser *p) {
     GclExpr *left = parse_expr_binary(p, 1);
     if (!left || p->err) return left;
     if (match(p, TOK_ASSIGN)) {
@@ -902,8 +949,10 @@ static void free_stmt(GclStmt *s);
    Tek noktadan damgalayan sarmalayici (wrapper): ic ayristirici artik
    parse_stmt_raw'dir ve tum ozyinelemeli cagrilar bu sarmalayicidan gecer. */
 static GclStmt *parse_stmt(Parser *p) {
+    if (!enter_parse(p)) return NULL;
     GclToken *start = peek(p);
     GclStmt *s = parse_stmt_raw(p);
+    p->depth--;
     if (s && start) stamp_stmt(s, start);
     return s;
 }
@@ -1798,6 +1847,7 @@ static GclProgram *parse_tokens(GclTokenList *tokens, GclDiagList *diags,
     p.count = tokens->count;
     p.pos = 0;
     p.err = 0;
+    p.depth = 0;
     p.msg = NULL;
     /* `diags` alanı burada HİÇ başlatılmıyordu; parse_error() `if (!p->diags)`
        ile okuduğu için her söz dizimi hatası ilklendirilmemiş bir pointer
@@ -1816,8 +1866,21 @@ static GclProgram *parse_tokens(GclTokenList *tokens, GclDiagList *diags,
             chain->next = NULL;
             if (chain->kind == STMT_EXPR && chain->u.expr == NULL) { free(chain); chain = nx; continue; }
             if (prog->count >= cap) {
-                cap = cap ? cap * 2 : 16;
-                prog->stmts = (GclStmt **)realloc(prog->stmts, (size_t)cap * sizeof(GclStmt *));
+                int next_cap = cap ? cap * 2 : 16;
+                GclStmt **grown = (GclStmt **)realloc(prog->stmts, (size_t)next_cap * sizeof(*grown));
+                if (!grown) {
+                    free_stmt(chain);
+                    while (nx) {
+                        GclStmt *next = nx->next;
+                        nx->next = NULL;
+                        free_stmt(nx);
+                        nx = next;
+                    }
+                    set_err(&p, "out of memory while growing program");
+                    break;
+                }
+                prog->stmts = grown;
+                cap = next_cap;
             }
             prog->stmts[prog->count++] = chain;
             chain = nx;

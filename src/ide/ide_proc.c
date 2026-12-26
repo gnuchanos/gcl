@@ -174,14 +174,24 @@ void gcl_ide_proc_kill(Editor *ed) {
     if (p->hWrite) CloseHandle(p->hWrite);
 #else
     if (p->pid > 0) {
-        kill(p->pid, SIGTERM);
-        for (int i = 0; i < 10; i++) {
-            int st; pid_t r = waitpid(p->pid, &st, WNOHANG);
-            if (r == p->pid || r == -1) break;
-            usleep(20000);
+        pid_t pid = p->pid;
+        int status;
+        pid_t result;
+        do { result = waitpid(pid, &status, WNOHANG); } while (result < 0 && errno == EINTR);
+        if (result == 0) {
+            if (kill(-pid, SIGTERM) < 0 && errno == ESRCH) (void)kill(pid, SIGTERM);
+            for (int i = 0; i < 10; i++) {
+                do { result = waitpid(pid, &status, WNOHANG); }
+                while (result < 0 && errno == EINTR);
+                if (result != 0) break;
+                usleep(20000);
+            }
+            if (result == 0) {
+                if (kill(-pid, SIGKILL) < 0 && errno == ESRCH) (void)kill(pid, SIGKILL);
+                do { result = waitpid(pid, &status, 0); } while (result < 0 && errno == EINTR);
+            }
         }
-        kill(p->pid, SIGKILL);
-        waitpid(p->pid, NULL, 0);
+        p->pid = 0;
     }
     if (p->pipe_fd[0] >= 0) close(p->pipe_fd[0]);
     if (p->pipe_fd[1] >= 0) close(p->pipe_fd[1]);
@@ -257,7 +267,8 @@ static void gcl_ide_proc_start_internal(Editor *ed, const char *cmd,
     si.hStdOutput = p->hWrite;
     si.dwFlags = STARTF_USESTDHANDLES;
 
-    BOOL ok = CreateProcessA(argv ? argv[0] : NULL, cmdline, NULL, NULL, TRUE,
+    const char *application = argv && (strchr(argv[0], '\\') || strchr(argv[0], '/')) ? argv[0] : NULL;
+    BOOL ok = CreateProcessA(application, cmdline, NULL, NULL, TRUE,
                              CREATE_NO_WINDOW, NULL, NULL, &si, &pi);
     if (!ok) {
         DWORD error_code = GetLastError();
@@ -310,13 +321,14 @@ static void gcl_ide_proc_start_internal(Editor *ed, const char *cmd,
         return;
     }
     if (pid == 0) {
-        /* child */
+        /* Create a process group so Stop can also terminate child processes. */
+        (void)setpgid(0, 0);
         close(fd[0]);
         dup2(fd[1], STDOUT_FILENO);
         dup2(fd[1], STDERR_FILENO);
         close(fd[1]);
         if (argv) {
-            execv(argv[0], (char *const *)argv);
+            execvp(argv[0], (char *const *)argv);
             static const char failure[] = "gcl IDE: could not execute child process\n";
             (void)write(STDERR_FILENO, failure, sizeof(failure) - 1);
             _exit(127);
@@ -324,6 +336,7 @@ static void gcl_ide_proc_start_internal(Editor *ed, const char *cmd,
         execl("/bin/sh", "sh", "-c", cmd, (char *)NULL);
         _exit(127);
     }
+    (void)setpgid(pid, pid);
     close(fd[1]);
     p->pid = pid;
     p->pipe_fd[0] = fd[0];
@@ -444,8 +457,9 @@ void gcl_ide_proc_poll(Editor *ed) {
     }
     int st;
     pid_t r = waitpid(p->pid, &st, WNOHANG);
-    if (r == p->pid || r == -1) {
+    if (r == p->pid || (r == -1 && errno != EINTR)) {
         int ec = (r == p->pid && WIFEXITED(st)) ? WEXITSTATUS(st) : -1;
+        p->pid = 0; /* waitpid has reaped it, or it is no longer our child */
         p->active = 0;
         /* Build/Run sonucunu status'ta göster */
         char res[256];
