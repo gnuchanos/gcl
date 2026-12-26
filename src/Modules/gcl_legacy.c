@@ -31,6 +31,25 @@ int gcl_legacy_build_source(const char *name, const char *dir,
     (void)output;
     return gcl_legacy_check_source(name, dir, source, len, line);
 }
+#elif defined(__EMSCRIPTEN__)
+int gcl_legacy_check_source(const char *name, const char *dir,
+                            const char *source, size_t len, unsigned line) {
+    (void)name; (void)dir; (void)source; (void)len; (void)line;
+    fputs("Legacy C diagnostics are unavailable in the browser runtime.\n", stderr);
+    return 1;
+}
+int gcl_legacy_crun_source(const char *name, const char *dir,
+                           const char *source, size_t len, unsigned line,
+                           int argc, char **argv) {
+    (void)argc; (void)argv;
+    return gcl_legacy_check_source(name, dir, source, len, line);
+}
+int gcl_legacy_build_source(const char *name, const char *dir,
+                            const char *source, size_t len, unsigned line,
+                            const char *output) {
+    (void)output;
+    return gcl_legacy_check_source(name, dir, source, len, line);
+}
 #else
 #include <spawn.h>
 #include <sys/wait.h>

@@ -476,7 +476,7 @@ typedef struct {
 
 #define VAR_CACHE_SIZE 64
 
-typedef struct GclEnv {
+struct GclEnv {
     Var *vars;
     unsigned long vars_generation;
     int has_wide;
@@ -495,7 +495,7 @@ typedef struct GclEnv {
     /* main(int argc, char *argv[]) support */
     int arg_count;
     char **arg_vals;
-} GclEnv;
+};
 
 /* forward declarations */
 static void free_struct_members(GclStructValue *m);
