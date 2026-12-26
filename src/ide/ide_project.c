@@ -541,8 +541,13 @@ void editor_build_project(Editor *ed) {
         while (odl > 0 && (out_dir[odl - 1] == '/' || out_dir[odl - 1] == '\\'))
             out_dir[--odl] = '\0';
     }
-    gcl_ensure_dir(out_dir);
-    gcl_clear_dir_contents(out_dir);
+    if (gcl_ensure_dir(out_dir) != 0) {
+        snprintf(ed->output, sizeof(ed->output),
+                 "Error: could not create build output folder '%s'\n", out_dir);
+        ed->output_len = strlen(ed->output);
+        ed->output_visible = 1;
+        return;
+    }
 
     /* runtime dir = parent of GCL_EXE_PATH (build/<os>/) */
     char runtime_dir[4096] = "";

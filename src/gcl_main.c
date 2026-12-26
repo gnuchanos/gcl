@@ -839,17 +839,12 @@ static int build_project(const char *gcdata, const char *out_dir_arg) {
     /* No -o given: build into the project's own out/ folder (never into the cwd). */
     if (!out_dir[0]) snprintf(out_dir, sizeof(out_dir), "%s/out", project_dir);
 
-    /* Create the output directory (otherwise the gcBundle cannot be written)
-       and clear stale files from prior builds before writing a fresh bundle. */
+    /* Create the output directory. Rebuilds overwrite only the named bundle
+       and executable; never recursively delete a user-supplied output folder. */
     if (gcl_ensure_dir(out_dir) != 0) {
         fprintf(stderr, "Error: could not create output directory '%s'\n", out_dir);
         return 1;
     }
-    if (gcl_clear_dir_contents(out_dir) != 0) {
-        fprintf(stderr, "Error: could not safely clean output directory '%s'\n", out_dir);
-        return 1;
-    }
-
     /* Runtime directory = build/<os>/ where the running gcl.exe lives (under Library/).
        Doc: ".gcBundle — all runtime and dll or so in this place". */
     char runtime_dir[4096] = "";

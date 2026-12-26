@@ -28,6 +28,7 @@ extern "C" {
 
 #define GCB_NAME_MAX    64
 #define GCB_PATH_MAX    512
+#define GCB_MAX_ENTRIES 65536u
 
 /* Entry types */
 #define GCB_ENTRY_FILE  0
@@ -123,6 +124,9 @@ int gcb_pack_dir(const char *dir, const char *name, const char *out_path);
  */
 int gcb_pack_project_runtime(const char *project_dir, const char *runtime_dir,
                              const char *name, const char *out_path);
+int gcb_pack_project_runtime_excluding(const char *project_dir, const char *runtime_dir,
+                                       const char *name, const char *out_path,
+                                       const char *excluded_project_dir);
 
 /* ---------- Error ---------- */
 

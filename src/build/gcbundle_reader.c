@@ -118,7 +118,7 @@ static int validate(GcbBundle *b) {
     b->header = *h;
     memcpy(b->name, h->name, (size_t)(name_end - h->name) + 1);
 
-    if (h->entry_count > 65536) {
+    if (h->entry_count > GCB_MAX_ENTRIES) {
         gcb_set_error("GCB: too many entries");
         return -1;
     }

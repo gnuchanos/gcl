@@ -1,3 +1,7 @@
+#if !defined(_WIN32) && !defined(_XOPEN_SOURCE)
+#define _XOPEN_SOURCE 700
+#endif
+
 /*
  * gcbundle_pack.c — turn a directory into a .gcBundle binary package.
  *
@@ -22,12 +26,14 @@
 #include <stdlib.h>
 #include <string.h>
 #include <sys/stat.h>
+#include <stdint.h>
 
 #ifdef _WIN32
 #include <windows.h>
 #include <direct.h>
 #include <io.h>
 #else
+#include <sys/types.h>
 #include <dirent.h>
 #include <unistd.h>
 #endif
@@ -45,7 +51,10 @@ static size_t g_entry_cap;
 
 static int entries_grow(void) {
     if (g_entry_count < g_entry_cap) return 0;
+    if (g_entry_count >= GCB_MAX_ENTRIES) return -1;
     size_t new_cap = g_entry_cap ? g_entry_cap * 2 : 64;
+    if (new_cap > GCB_MAX_ENTRIES) new_cap = GCB_MAX_ENTRIES;
+    if (new_cap > SIZE_MAX / sizeof(Entry)) return -1;
     Entry *ne = (Entry *)realloc(g_entries, new_cap * sizeof(Entry));
     if (!ne) return -1;
     g_entries = ne;
@@ -137,15 +146,32 @@ static int collect_file(const char *full, const char *rel) {
     if (should_skip(rel, 0)) return 0;
 
     FILE *f = fopen(full, "rb");
-    if (!f) return 0;                      /* SKIP an unreadable file (all platforms) */
-    if (fseek(f, 0, SEEK_END) != 0) { fclose(f); return 0; }
-    long sz = ftell(f);
-    if (sz < 0) { fclose(f); return 0; }
-    rewind(f);
-    unsigned char *buf = (unsigned char *)malloc((size_t)sz + 1);
-    if (!buf) { fclose(f); return 0; }
-    size_t rd = fread(buf, 1, (size_t)sz, f);
-    fclose(f);
+    if (!f) return 0; /* An unreadable source file is skipped consistently. */
+#ifdef _WIN32
+    if (_fseeki64(f, 0, SEEK_END) != 0) { fclose(f); return -1; }
+    long long file_size = _ftelli64(f);
+    if (file_size < 0 || _fseeki64(f, 0, SEEK_SET) != 0) { fclose(f); return -1; }
+#else
+    if (fseeko(f, 0, SEEK_END) != 0) { fclose(f); return -1; }
+    off_t file_size = ftello(f);
+    if (file_size < 0 || fseeko(f, 0, SEEK_SET) != 0) { fclose(f); return -1; }
+#endif
+    if ((uint64_t)file_size > UINT32_MAX) {
+        fclose(f);
+        gcb_set_error("pack: file exceeds 4GB bundle entry limit");
+        return -1;
+    }
+    size_t expected = (size_t)file_size;
+    unsigned char *buf = (unsigned char *)malloc(expected ? expected : 1);
+    if (!buf) { fclose(f); return -1; }
+    size_t rd = expected ? fread(buf, 1, expected, f) : 0;
+    int failed = (rd != expected) || ferror(f);
+    if (fclose(f) != 0) failed = 1;
+    if (failed) {
+        free(buf);
+        gcb_set_error("pack: could not read source file completely");
+        return -1;
+    }
 
     Entry *e = NULL;
     if (entry_slot(&e) != 0) { free(buf); return -1; }
@@ -170,6 +196,22 @@ static int add_dir_entry(const char *rel) {
     return 0;
 }
 
+/* Compare existing directories after resolving relative components. */
+static int same_directory_path(const char *left, const char *right) {
+    char a[8192];
+    char b[8192];
+    if (!left || !right || !left[0] || !right[0]) return 0;
+#ifdef _WIN32
+    if (!_fullpath(a, left, sizeof(a)) || !_fullpath(b, right, sizeof(b))) return 0;
+    for (char *p = a; *p; ++p) if (*p == '/') *p = '\\';
+    for (char *p = b; *p; ++p) if (*p == '/') *p = '\\';
+    return _stricmp(a, b) == 0;
+#else
+    if (!realpath(left, a) || !realpath(right, b)) return 0;
+    return strcmp(a, b) == 0;
+#endif
+}
+
 /* ---------- Directory walk ---------- */
 
 /*
@@ -190,9 +232,12 @@ static int add_dir_entry(const char *rel) {
 /* Current directory recursion depth (for the GCB_MAX_DEPTH guard). */
 static int g_dir_depth = 0;
 
-static int collect_dir(const char *base, const char *rel) {
+static int collect_dir(const char *base, const char *rel, int skip_project_output,
+                       const char *excluded_project_dir) {
     int top_level = (!rel || rel[0] == '\0');
     const char *r = (rel && rel[0]) ? rel : "";
+    if (skip_project_output &&
+        (strcmp(r, "out") == 0 || strncmp(r, "out/", 4) == 0)) return 0;
 
     /* PK-6: if base already ends with a separator, a second separator is not
        added — a double separator (especially in UNC / root paths) can be
@@ -229,11 +274,13 @@ static int collect_dir(const char *base, const char *rel) {
     if (_stat(full, &st) != 0) return top_level ? -1 : 0;
     if (st.st_mode & _S_IFREG) return collect_file(full, rel);
     if (!(st.st_mode & _S_IFDIR)) return 0;
+    if (excluded_project_dir && same_directory_path(full, excluded_project_dir)) return 0;
 #else
     struct stat st;
     if (stat(full, &st) != 0) return top_level ? -1 : 0;
     if (S_ISREG(st.st_mode)) return collect_file(full, rel);
     if (!S_ISDIR(st.st_mode)) return 0;
+    if (excluded_project_dir && same_directory_path(full, excluded_project_dir)) return 0;
 #endif
 
     /* This is a directory */
@@ -266,7 +313,7 @@ static int collect_dir(const char *base, const char *rel) {
             fprintf(stderr, "[gcbundle] skipped (rel too long): %s\n", ffd.cFileName);
             continue;
         }
-        if (collect_dir(base, sub_rel) != 0) { FindClose(h); g_dir_depth--; return -1; }
+        if (collect_dir(base, sub_rel, skip_project_output, excluded_project_dir) != 0) { FindClose(h); g_dir_depth--; return -1; }
     } while (FindNextFileA(h, &ffd));
     FindClose(h);
 #else
@@ -282,7 +329,7 @@ static int collect_dir(const char *base, const char *rel) {
             fprintf(stderr, "[gcbundle] skipped (rel too long): %s\n", ent->d_name);
             continue;
         }
-        if (collect_dir(base, sub_rel) != 0) { closedir(d); g_dir_depth--; return -1; }
+        if (collect_dir(base, sub_rel, skip_project_output, excluded_project_dir) != 0) { closedir(d); g_dir_depth--; return -1; }
     }
     closedir(d);
 #endif
@@ -299,6 +346,11 @@ static int write_all(FILE *f, const void *data, size_t size) {
 
 /* Writes the collected g_entries as a package (header + entry table + blob). */
 static int write_bundle(const char *name, const char *out_path) {
+    if (g_entry_count > GCB_MAX_ENTRIES) {
+        entries_clear();
+        gcb_set_error("pack: too many entries for bundle reader");
+        return -1;
+    }
     FILE *f = fopen(out_path, "wb");
     if (!f) { entries_clear(); gcb_set_error("pack: cannot write output"); return -1; }
 
@@ -306,14 +358,14 @@ static int write_bundle(const char *name, const char *out_path) {
        header + entry table + blob total cannot exceed UINT32_MAX. If it does,
        give a CLEAR error instead of a silent uint32 overflow (data corruption). */
     {
-        size_t table_sz = (size_t)g_entry_count * sizeof(GcbEntryHeader);
-        size_t blob_sz = 0;
+        uint64_t table_sz = (uint64_t)g_entry_count * sizeof(GcbEntryHeader);
+        uint64_t blob_sz = 0;
         for (size_t i = 0; i < g_entry_count; i++) {
             if (g_entries[i].header.type == GCB_ENTRY_FILE)
-                blob_sz += (size_t)g_entries[i].header.size;
+                blob_sz += (uint64_t)g_entries[i].header.size;
         }
-        size_t total = sizeof(GcbHeader) + table_sz + blob_sz;
-        if (total > (size_t)UINT32_MAX) {
+        uint64_t total = sizeof(GcbHeader) + table_sz + blob_sz;
+        if (total > UINT32_MAX) {
             fclose(f);
             entries_clear();
             gcb_set_error("pack: bundle exceeds 4GB (uint32 offset) limit");
@@ -353,12 +405,18 @@ static int write_bundle(const char *name, const char *out_path) {
         }
     }
 
-    fclose(f);
+    if (fclose(f) != 0) {
+        remove(out_path);
+        entries_clear();
+        gcb_set_error("pack: could not finish writing output");
+        return -1;
+    }
     entries_clear();
     return 0;
 
 fail:
     fclose(f);
+    remove(out_path);
     entries_clear();
     gcb_set_error("pack: write failed");
     return -1;
@@ -369,24 +427,35 @@ int gcb_pack_dir(const char *dir, const char *name, const char *out_path) {
     if (!path_is_dir(dir)) { gcb_set_error("pack: directory not found"); return -1; }
 
     entries_clear();
-    if (collect_dir(dir, "") != 0) {
+    if (collect_dir(dir, "", 0, NULL) != 0) {
+        int too_many_entries = g_entry_count >= GCB_MAX_ENTRIES;
         entries_clear();
-        gcb_set_error("pack: could not traverse directory");
+        gcb_set_error(too_many_entries
+            ? "pack: too many entries for bundle reader"
+            : "pack: could not traverse directory");
         return -1;
     }
     return write_bundle(name, out_path);
 }
 
-int gcb_pack_project_runtime(const char *project_dir, const char *runtime_dir,
-                             const char *name, const char *out_path) {
+int gcb_pack_project_runtime_excluding(const char *project_dir, const char *runtime_dir,
+                                       const char *name, const char *out_path,
+                                       const char *excluded_project_dir) {
     if (!project_dir || !out_path) { gcb_set_error("pack: null path"); return -1; }
     if (!path_is_dir(project_dir)) { gcb_set_error("pack: project directory not found"); return -1; }
+    if (excluded_project_dir && same_directory_path(project_dir, excluded_project_dir)) {
+        gcb_set_error("pack: output directory cannot be the project directory");
+        return -1;
+    }
 
     entries_clear();
     /* Project files (scripts/, assets/, main.gcsf, ...) */
-    if (collect_dir(project_dir, "") != 0) {
+    if (collect_dir(project_dir, "", 1, excluded_project_dir) != 0) {
+        int too_many_entries = g_entry_count >= GCB_MAX_ENTRIES;
         entries_clear();
-        gcb_set_error("pack: could not traverse project directory");
+        gcb_set_error(too_many_entries
+            ? "pack: too many entries for bundle reader"
+            : "pack: could not traverse project directory");
         return -1;
     }
     /* Runtime (all DLL/SO under Library/) — embed with the "Library" prefix.
@@ -403,11 +472,20 @@ int gcb_pack_project_runtime(const char *project_dir, const char *runtime_dir,
             gcb_set_error("pack: runtime 'Library' directory not found");
             return -1;
         }
-        if (collect_dir(runtime_dir, "Library") != 0) {
+        if (collect_dir(runtime_dir, "Library", 0, NULL) != 0) {
+            int too_many_entries = g_entry_count >= GCB_MAX_ENTRIES;
             entries_clear();
-            gcb_set_error("pack: could not traverse runtime directory");
+            gcb_set_error(too_many_entries
+                ? "pack: too many entries for bundle reader"
+                : "pack: could not traverse runtime directory");
             return -1;
         }
     }
     return write_bundle(name, out_path);
+}
+
+int gcb_pack_project_runtime(const char *project_dir, const char *runtime_dir,
+                             const char *name, const char *out_path) {
+    return gcb_pack_project_runtime_excluding(project_dir, runtime_dir, name,
+                                              out_path, NULL);
 }

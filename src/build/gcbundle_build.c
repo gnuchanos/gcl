@@ -63,7 +63,8 @@ int gcb_build_project(const char *project_dir, const char *project_name,
     char out_path[4096];
     if (make_bundle_out_path(out_path, sizeof(out_path), out_dir, project_name) != 0)
         return -1;
-    return gcb_pack_dir(project_dir, project_name, out_path);
+    return gcb_pack_project_runtime_excluding(project_dir, NULL, project_name,
+                                              out_path, out_dir);
 }
 
 /* Packs the project root + runtime (Library/) directory into a .gcBundle.
@@ -78,5 +79,6 @@ int gcb_build_project_runtime(const char *project_dir, const char *runtime_dir,
     char out_path[4096];
     if (make_bundle_out_path(out_path, sizeof(out_path), out_dir, project_name) != 0)
         return -1;
-    return gcb_pack_project_runtime(project_dir, runtime_dir, project_name, out_path);
+    return gcb_pack_project_runtime_excluding(project_dir, runtime_dir, project_name,
+                                              out_path, out_dir);
 }
