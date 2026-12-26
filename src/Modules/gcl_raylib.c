@@ -206,11 +206,15 @@ static const char *asset_path(const char *name) {
     if (FileExists(name)) return asset_cache_put(name, name);   /* olduğu yerde */
     dir = getenv("GCL_PROJECT_DIR");
     if (dir && dir[0]) {
-        snprintf(resolved, sizeof(resolved), "%s/assets/%s", dir, name);
-        if (FileExists(resolved)) return asset_cache_put(name, resolved);
+        int n = snprintf(resolved, sizeof(resolved), "%s/assets/%s", dir, name);
+        if (n >= 0 && (size_t)n < sizeof(resolved) && FileExists(resolved))
+            return asset_cache_put(name, resolved);
     }
-    snprintf(resolved, sizeof(resolved), "assets/%s", name);
-    if (FileExists(resolved)) return asset_cache_put(name, resolved);
+    {
+        int n = snprintf(resolved, sizeof(resolved), "assets/%s", name);
+        if (n >= 0 && (size_t)n < sizeof(resolved) && FileExists(resolved))
+            return asset_cache_put(name, resolved);
+    }
     return asset_cache_put(name, name);   /* bulunamadi: yazılan adı kalıcı kopyala */
 }
 

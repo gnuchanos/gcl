@@ -1035,6 +1035,56 @@ static void scan_c_tree(const char *path, GclCTestTree *tree, unsigned depth) {
         tree->failures++;
         return;
     }
+#ifdef _WIN32
+    DWORD attrs = GetFileAttributesA(path);
+    if (attrs == INVALID_FILE_ATTRIBUTES) {
+        fprintf(stderr, "Legacy: cannot inspect '%s' (Windows error %lu).\n",
+                path, (unsigned long)GetLastError());
+        tree->failures++;
+        return;
+    }
+    /* Match POSIX lstat behavior: do not follow symlinks/junctions, which can
+       otherwise create cycles while recursively scanning a project tree. */
+    if (attrs & FILE_ATTRIBUTE_REPARSE_POINT) return;
+    if (!(attrs & FILE_ATTRIBUTE_DIRECTORY)) {
+        const char *ext = strrchr(path, '.');
+        if (ext && (strcmp(ext, ".c") == 0 || strcmp(ext, ".h") == 0 ||
+                    strcmp(ext, ".gcsf") == 0))
+            check_c_tree_file(path, tree);
+        return;
+    }
+    char pattern[4096];
+    int pn = snprintf(pattern, sizeof(pattern), "%s\\*", path);
+    if (pn < 0 || (size_t)pn >= sizeof(pattern)) {
+        fprintf(stderr, "Legacy: path is too long under '%s'.\n", path);
+        tree->failures++;
+        return;
+    }
+    WIN32_FIND_DATAA entry;
+    HANDLE search = FindFirstFileA(pattern, &entry);
+    if (search == INVALID_HANDLE_VALUE) {
+        DWORD err = GetLastError();
+        if (err != ERROR_FILE_NOT_FOUND) {
+            fprintf(stderr, "Legacy: cannot read directory '%s' (Windows error %lu).\n",
+                    path, (unsigned long)err);
+            tree->failures++;
+        }
+        return;
+    }
+    do {
+        if (strcmp(entry.cFileName, ".") == 0 || strcmp(entry.cFileName, "..") == 0 ||
+            is_generated_directory(entry.cFileName)) continue;
+        char child[4096];
+        int n = snprintf(child, sizeof(child), "%s\\%s", path, entry.cFileName);
+        if (n < 0 || (size_t)n >= sizeof(child)) {
+            fprintf(stderr, "Legacy: path is too long under '%s'.\n", path);
+            tree->failures++;
+            continue;
+        }
+        scan_c_tree(child, tree, depth + 1);
+    } while (FindNextFileA(search, &entry));
+    FindClose(search);
+#else
     struct stat st;
     if (lstat(path, &st) != 0) {
         fprintf(stderr, "Legacy: cannot inspect '%s': %s\n", path, strerror(errno));
@@ -1070,6 +1120,7 @@ static void scan_c_tree(const char *path, GclCTestTree *tree, unsigned depth) {
         scan_c_tree(child, tree, depth + 1);
     }
     closedir(dir);
+#endif
 }
 
 static int command_test_tree(const char *path) {

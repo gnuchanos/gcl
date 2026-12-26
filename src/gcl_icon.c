@@ -356,7 +356,7 @@ static int win_apply_icon_bytes(const unsigned char *png, size_t png_sz,
     /* Vista+ accepts a PNG payload inside RT_ICON (no BMP/ICO conversion). */
     SetLastError(0);
     BOOL ok = UpdateResourceA(upd, RT_ICON, MAKEINTRESOURCEA(GCL_ICON_ID),
-                              LANG_NEUTRAL, png, (DWORD)png_sz);
+                              LANG_NEUTRAL, (LPVOID)png, (DWORD)png_sz);
     DWORD res_err = ok ? 0 : GetLastError();
     if (!ok)
         icon_set_error("UpdateResourceA(RT_ICON) failed (%lu bytes, Win32 error %lu)",
