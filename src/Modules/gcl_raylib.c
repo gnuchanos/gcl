@@ -165,6 +165,7 @@ static float ff(const char *s){ return s? (float)atof(s) : 0.0f; }
 
 typedef struct { char name[ASSET_NAME_MAX]; char path[ASSET_PATH_MAX]; } AssetCacheEntry;
 static AssetCacheEntry g_asset_cache[ASSET_CACHE_SLOTS];
+static char g_asset_fallback[ASSET_PATH_MAX];
 static int g_asset_cache_n    = 0;   /* kullanılan yuva sayısı (0..SLOTS) */
 static int g_asset_cache_next = 0;   /* dolduğunda sıradaki kurban (round-robin) */
 
@@ -179,7 +180,12 @@ static const char *asset_cache_get(const char *name) {
    `path` aynen doner; bu yalnizca olagan disi uzun adlarda olur. */
 static const char *asset_cache_put(const char *name, const char *path) {
     AssetCacheEntry *e;
-    if (strlen(name) >= ASSET_NAME_MAX || strlen(path) >= ASSET_PATH_MAX) return path;
+    if (strlen(name) >= ASSET_NAME_MAX || strlen(path) >= ASSET_PATH_MAX) {
+        /* Keep the fallback in static storage. `path` can point to the local
+           resolved buffer in asset_path(), so returning it would dangle. */
+        snprintf(g_asset_fallback, sizeof(g_asset_fallback), "%s", name);
+        return g_asset_fallback;
+    }
     if (g_asset_cache_n < ASSET_CACHE_SLOTS) {
         e = &g_asset_cache[g_asset_cache_n++];
     } else {

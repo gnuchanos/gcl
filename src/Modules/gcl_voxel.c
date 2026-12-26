@@ -109,7 +109,22 @@ static int vx_int(const char *text,int limit,int *out){
     *out=(int)v;return 1;
 }
 static int noise_hash(int lattice_x,int lattice_z,int salt){int x=modp(lattice_x,251),z=modp(lattice_z,251),mixed=modp(x*73+z*179+salt*37,1009);return modp(mixed*mixed*29+x*199+z*101+salt*13,1009);}
-static float smooth_noise(float x,float z,int scale,int salt){int x0=(int)floorf(x/scale),z0=(int)floorf(z/scale);float tx=x/scale-x0,tz=z/scale-z0,sx=tx*tx*(3.0f-2.0f*tx),sz=tz*tz*(3.0f-2.0f*tz);float a=noise_hash(x0,z0,salt)/504.0f-1.0f,b=noise_hash(x0+1,z0,salt)/504.0f-1.0f,c=noise_hash(x0,z0+1,salt)/504.0f-1.0f,d=noise_hash(x0+1,z0+1,salt)/504.0f-1.0f;float near=a+(b-a)*sx,far=c+(d-c)*sx;return near+(far-near)*sz;}
+static float smooth_noise(float x, float z, int scale, int salt) {
+    int x0 = (int)floorf(x / scale);
+    int z0 = (int)floorf(z / scale);
+    float tx = x / scale - x0;
+    float tz = z / scale - z0;
+    float sx = tx * tx * (3.0f - 2.0f * tx);
+    float sz = tz * tz * (3.0f - 2.0f * tz);
+    float a = noise_hash(x0, z0, salt) / 504.0f - 1.0f;
+    float b = noise_hash(x0 + 1, z0, salt) / 504.0f - 1.0f;
+    float c = noise_hash(x0, z0 + 1, salt) / 504.0f - 1.0f;
+    float d = noise_hash(x0 + 1, z0 + 1, salt) / 504.0f - 1.0f;
+    float near_value = a + (b - a) * sx;
+    float far_value = c + (d - c) * sx;
+
+    return near_value + (far_value - near_value) * sz;
+}
 static int height_at(int x,int z,int b){float n=smooth_noise((float)x,(float)z,128,17),h=smooth_noise((float)x,(float)z,48,43),d=smooth_noise((float)x,(float)z,20,71),mount=smooth_noise((float)x,(float)z,192,83),height=24.0f+n*5.0f+h*4.0f+d*1.5f;if(mount>0.15f)height+=(mount-0.15f)*9.0f;(void)b;if(height<8.0f)height=8.0f;if(height>VX_Y-8)height=VX_Y-8;return (int)height;}
 static int id_at(int x,int y,int z){int cx=floordiv(x,VX_CHUNK),cz=floordiv(z,VX_CHUNK),s=slot(cx,cz);if(y<0||y>=VX_Y||!chunks[s].valid||chunks[s].key_x!=cx||chunks[s].key_z!=cz)return 0;return blocks[s][y][modp(z,VX_CHUNK)][modp(x,VX_CHUNK)];}
 static void unload_chunk(VxChunk*c){if(c->mesh.vertexCount>0)UnloadMesh(c->mesh);if(c->water_mesh.vertexCount>0)UnloadMesh(c->water_mesh);memset(&c->mesh,0,sizeof(c->mesh));memset(&c->water_mesh,0,sizeof(c->water_mesh));}
