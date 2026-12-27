@@ -42,6 +42,7 @@ typedef struct {
     int vhs_strength;
     int crt_strength;
     int sound;
+    char export_template_zip[3][4096];
 } GclIdeSettings;
 
 typedef struct {

@@ -12,6 +12,8 @@
 
 #define MAX_THEMES 16
 
+int gcl_ensure_dir(const char *dir);
+
 static const GclIdeThemeEntry g_themes[] = {
     { "Purple", {
         { 20, 14, 44, 255 },       /* bg          */
@@ -169,14 +171,53 @@ GclIdeTheme gcl_ide_theme_get(int index) {
 
 /* ---------- settings load/save ---------- */
 
-static const char *settings_path(void) {
+static int settings_file_exists(const char *path) {
+    FILE *f = fopen(path, "rb");
+    if (!f) return 0;
+    fclose(f);
+    return 1;
+}
+
+static const char *settings_path(int for_save) {
     static char path[4096];
-    const char *cwd = getenv("GCL_IDE_SETTINGS");
-    if (cwd && cwd[0]) {
-        snprintf(path, sizeof(path), "%s", cwd);
+    static char directory[4096];
+    const char *override = getenv("GCL_IDE_SETTINGS");
+    if (override && override[0]) {
+        snprintf(path, sizeof(path), "%s", override);
         return path;
     }
-    snprintf(path, sizeof(path), "ide.gcsettings");
+
+#ifdef _WIN32
+    const char *base = getenv("APPDATA");
+    if (base && base[0]) {
+        if (snprintf(directory, sizeof(directory), "%s\\GCL", base) >= (int)sizeof(directory) ||
+            snprintf(path, sizeof(path), "%s\\ide.gcsettings", directory) >= (int)sizeof(path))
+            return "ide.gcsettings";
+    } else {
+        base = getenv("USERPROFILE");
+        if (!base || !base[0] ||
+            snprintf(directory, sizeof(directory), "%s\\AppData\\Roaming\\GCL", base) >= (int)sizeof(directory) ||
+            snprintf(path, sizeof(path), "%s\\ide.gcsettings", directory) >= (int)sizeof(path))
+            return "ide.gcsettings";
+    }
+#else
+    const char *base = getenv("XDG_CONFIG_HOME");
+    if (base && base[0] && base[0] == '/') {
+        if (snprintf(directory, sizeof(directory), "%s/gcl", base) >= (int)sizeof(directory) ||
+            snprintf(path, sizeof(path), "%s/ide.gcsettings", directory) >= (int)sizeof(path))
+            return "ide.gcsettings";
+    } else {
+        base = getenv("HOME");
+        if (!base || !base[0] ||
+            snprintf(directory, sizeof(directory), "%s/.config/gcl", base) >= (int)sizeof(directory) ||
+            snprintf(path, sizeof(path), "%s/ide.gcsettings", directory) >= (int)sizeof(path))
+            return "ide.gcsettings";
+    }
+#endif
+    if (gcl_ensure_dir(directory) != 0) return "ide.gcsettings";
+    /* Migrate existing preferences from the old working-directory location. */
+    if (!for_save && !settings_file_exists(path) && settings_file_exists("ide.gcsettings"))
+        return "ide.gcsettings";
     return path;
 }
 
@@ -199,7 +240,8 @@ int gcl_ide_settings_load(GclIdeSettings *s) {
     s->vhs_strength = 30;
     s->crt_strength = 30;
     s->sound = 0;                  /* typewriter sound off by default (monotony) */
-    FILE *f = fopen(settings_path(), "r");
+    memset(s->export_template_zip, 0, sizeof(s->export_template_zip));
+    FILE *f = fopen(settings_path(0), "r");
     if (!f) return -1;
     char line[4096];
     while (fgets(line, sizeof(line), f)) {
@@ -221,6 +263,16 @@ int gcl_ide_settings_load(GclIdeSettings *s) {
         else if (strncmp(line, "vhs_strength=", 13) == 0) s->vhs_strength = atoi(line + 13);
         else if (strncmp(line, "crt_strength=", 13) == 0) s->crt_strength = atoi(line + 13);
         else if (strncmp(line, "sound=", 6) == 0) s->sound = atoi(line + 6);
+        else if (strncmp(line, "export_linux=", 13) == 0) {
+            if (strlen(line + 13) < sizeof(s->export_template_zip[0]))
+                snprintf(s->export_template_zip[0], sizeof(s->export_template_zip[0]), "%s", line + 13);
+        } else if (strncmp(line, "export_windows=", 15) == 0) {
+            if (strlen(line + 15) < sizeof(s->export_template_zip[1]))
+                snprintf(s->export_template_zip[1], sizeof(s->export_template_zip[1]), "%s", line + 15);
+        } else if (strncmp(line, "export_browser=", 15) == 0) {
+            if (strlen(line + 15) < sizeof(s->export_template_zip[2]))
+                snprintf(s->export_template_zip[2], sizeof(s->export_template_zip[2]), "%s", line + 15);
+        }
     }
     fclose(f);
     if (s->theme_index < 0 || s->theme_index >= g_theme_count) s->theme_index = 0;
@@ -239,7 +291,7 @@ int gcl_ide_settings_load(GclIdeSettings *s) {
 
 int gcl_ide_settings_save(const GclIdeSettings *s) {
     if (!s) return -1;
-    FILE *f = fopen(settings_path(), "w");
+    FILE *f = fopen(settings_path(1), "w");
     if (!f) return -1;
     fprintf(f, "font=%d\n", s->font_size);
     fprintf(f, "theme=%d\n", s->theme_index);
@@ -257,6 +309,8 @@ int gcl_ide_settings_save(const GclIdeSettings *s) {
     fprintf(f, "vhs_strength=%d\n", s->vhs_strength);
     fprintf(f, "crt_strength=%d\n", s->crt_strength);
     fprintf(f, "sound=%d\n", s->sound);
-    fclose(f);
-    return 0;
+    fprintf(f, "export_linux=%s\n", s->export_template_zip[0]);
+    fprintf(f, "export_windows=%s\n", s->export_template_zip[1]);
+    fprintf(f, "export_browser=%s\n", s->export_template_zip[2]);
+    return fclose(f) == 0 ? 0 : -1;
 }

@@ -4,6 +4,7 @@
 #include <ctype.h>
 #include <errno.h>
 #include <stdio.h>
+#include <stdarg.h>
 #include <stdlib.h>
 #include <string.h>
 #include <sys/stat.h>
@@ -177,6 +178,38 @@ static int path_join(char *out, size_t capacity, const char *left, const char *r
     return written >= 0 && (size_t)written < capacity ? 0 : -1;
 }
 
+static void export_logf(const char *project_dir, const char *format, ...) {
+    char path[GCL_BUILD_PATH_MAX];
+    if (!project_dir || !project_dir[0] ||
+        path_join(path, sizeof(path), project_dir, "project.gclog") != 0) return;
+    FILE *file = fopen(path, "ab");
+    if (!file) return;
+    va_list args;
+    va_start(args, format);
+    vfprintf(file, format, args);
+    va_end(args);
+    if (fclose(file) != 0) return;
+}
+
+static int export_fail(const char *project_dir, char *error,
+                       unsigned long error_size, const char *message) {
+    export_logf(project_dir, "[Export] ERROR: %s\n", message ? message : "export failed");
+    return build_error(error, error_size, message);
+}
+
+static int browser_template_library_valid(const char *template_dir) {
+    char path[GCL_BUILD_PATH_MAX];
+    char manifest[64];
+    if (path_join(path, sizeof(path), template_dir, "Library/browser-modules.txt") != 0)
+        return 0;
+    FILE *file = fopen(path, "rb");
+    if (!file) return 0;
+    int valid = fgets(manifest, sizeof(manifest), file) &&
+                strcmp(manifest, "gcl-browser-builtins-v1\n") == 0;
+    fclose(file);
+    return valid;
+}
+
 static int is_absolute_path(const char *path) {
     if (!path || !path[0]) return 0;
 #ifdef _WIN32
@@ -326,12 +359,20 @@ int gcl_export_project(const GclExportRequest *request,
     const char *output_ext = NULL;
     int browser_export = 0;
     if (!request || !request->project_dir || !request->preset_name ||
-        !valid_preset_name(request->preset_name))
+        !valid_preset_name(request->preset_name)) {
+        if (request && request->project_dir)
+            return export_fail(request->project_dir, error, error_size, "invalid export request");
         return build_error(error, error_size, "invalid export request");
-    if (preset_lookup(request->project_dir, request->preset_name, &preset, error, error_size) != 0)
+    }
+    export_logf(request->project_dir, "\n=== Export started: %s ===\n", request->preset_name);
+    if (preset_lookup(request->project_dir, request->preset_name, &preset, error, error_size) != 0) {
+        export_logf(request->project_dir, "[Export] ERROR: %s\n", error ? error : "preset lookup failed");
         return -1;
+    }
+    export_logf(request->project_dir, "[Export] Target: %s / %s\n",
+                preset.platform, preset.architecture);
     if (!template_name_valid(preset.template_name))
-        return build_error(error, error_size, "invalid export template name");
+        return export_fail(request->project_dir, error, error_size, "invalid export template name");
     if (strcmp(preset.platform, "windows") == 0) {
         exe_name = "gcl.exe";
         output_ext = ".exe";
@@ -341,17 +382,18 @@ int gcl_export_project(const GclExportRequest *request,
     } else if (strcmp(preset.platform, "browser") == 0) {
         browser_export = 1;
     } else {
-        return build_error(error, error_size, "platform must be windows, linux, or browser");
+        return export_fail(request->project_dir, error, error_size, "platform must be windows, linux, or browser");
     }
     if (read_project_name(request->project_dir, project_name, sizeof(project_name)) != 0)
-        return build_error(error, error_size, "could not read project_name from project.gcdata");
+        return export_fail(request->project_dir, error, error_size, "could not read project_name from project.gcdata");
 
     const char *templates = request->templates_dir;
     if (!templates || !templates[0]) templates = getenv("GCL_EXPORT_TEMPLATES_DIR");
     if (!templates || !templates[0])
-        return build_error(error, error_size, "set GCL_EXPORT_TEMPLATES_DIR or pass --templates");
+        return export_fail(request->project_dir, error, error_size, "set GCL_EXPORT_TEMPLATES_DIR or pass --templates");
     if (path_join(template_dir, sizeof(template_dir), templates, preset.template_name) != 0)
-        return build_error(error, error_size, "export template path is too long");
+        return export_fail(request->project_dir, error, error_size, "export template path is too long");
+    export_logf(request->project_dir, "[Export] Template: %s\n", template_dir);
     /* Also accept a template leaf directory directly. This lets IDEs select a
        downloaded `Downloads/windows` folder without forcing users to rename or
        rearrange the archive contents. The normal template-root layout remains
@@ -373,18 +415,22 @@ int gcl_export_project(const GclExportRequest *request,
         for (int i = 0; i < 3; i++) {
             char browser_file[GCL_BUILD_PATH_MAX];
             if (path_join(browser_file, sizeof(browser_file), template_dir, browser_files[i]) != 0)
-                return build_error(error, error_size, "browser template path is too long");
+                return export_fail(request->project_dir, error, error_size, "browser template path is too long");
             FILE *file = fopen(browser_file, "rb");
             if (!file)
-                return build_error(error, error_size, "browser template needs index.html, gcl.js, and gcl.wasm");
+                return export_fail(request->project_dir, error, error_size, "browser template needs index.html, gcl.js, and gcl.wasm");
             fclose(file);
         }
+        if (!browser_template_library_valid(template_dir))
+            return export_fail(request->project_dir, error, error_size,
+                               "browser template is incompatible; select a new template with built-in modules");
+        export_logf(request->project_dir, "[Export] Browser runtime and built-in modules validated\n");
     } else {
         if (path_join(runtime_exe, sizeof(runtime_exe), template_dir, exe_name) != 0)
-            return build_error(error, error_size, "export runtime path is too long");
+            return export_fail(request->project_dir, error, error_size, "export runtime path is too long");
         FILE *template_file = fopen(runtime_exe, "rb");
         if (!template_file)
-            return build_error(error, error_size, "target export template executable is missing");
+            return export_fail(request->project_dir, error, error_size, "target export template executable is missing");
         fclose(template_file);
     }
 
@@ -393,13 +439,14 @@ int gcl_export_project(const GclExportRequest *request,
     if (is_absolute_path(output_setting)) {
         snprintf(output_dir, sizeof(output_dir), "%s", output_setting);
     } else if (path_join(output_dir, sizeof(output_dir), request->project_dir, output_setting) != 0) {
-        return build_error(error, error_size, "export output path is too long");
+        return export_fail(request->project_dir, error, error_size, "export output path is too long");
     }
     if (gcl_ensure_dir(output_dir) != 0)
-        return build_error(error, error_size, "could not create export output directory");
+        return export_fail(request->project_dir, error, error_size, "could not create export output directory");
+    export_logf(request->project_dir, "[Export] Output: %s\n", output_dir);
     if (path_join(output_bundle, sizeof(output_bundle), output_dir, project_name) != 0 ||
         strlen(output_bundle) + strlen(".gcBundle") >= sizeof(output_bundle))
-        return build_error(error, error_size, "export bundle path is too long");
+        return export_fail(request->project_dir, error, error_size, "export bundle path is too long");
     strcat(output_bundle, ".gcBundle");
 
     if (browser_export) {
@@ -415,27 +462,32 @@ int gcl_export_project(const GclExportRequest *request,
             path_join(output_js, sizeof(output_js), output_dir, "gcl.js") != 0 ||
             path_join(template_wasm, sizeof(template_wasm), template_dir, "gcl.wasm") != 0 ||
             path_join(output_wasm, sizeof(output_wasm), output_dir, "gcl.wasm") != 0)
-            return build_error(error, error_size, "browser output path is too long");
+            return export_fail(request->project_dir, error, error_size, "browser output path is too long");
+        export_logf(request->project_dir, "[Export] Copying browser HTML, JavaScript, and WebAssembly runtime\n");
         if (copy_runtime_executable(template_html, output_html) != 0 ||
             copy_runtime_executable(template_js, output_js) != 0 ||
             copy_runtime_executable(template_wasm, output_wasm) != 0)
-            return build_error(error, error_size, "could not copy browser runtime files");
+            return export_fail(request->project_dir, error, error_size, "could not copy browser runtime files");
         const char *bundle_file = strrchr(output_bundle, '/');
         if (!bundle_file) bundle_file = strrchr(output_bundle, '\\');
         bundle_file = bundle_file ? bundle_file + 1 : output_bundle;
         if (set_browser_bundle_name(output_html, bundle_file) != 0)
-            return build_error(error, error_size, "browser index.html needs the @@GCL_BUNDLE_NAME@@ placeholder");
+            return export_fail(request->project_dir, error, error_size, "browser index.html needs the @@GCL_BUNDLE_NAME@@ placeholder");
     }
 
+    export_logf(request->project_dir, "[Export] Packing project and %s runtime Library into %s.gcBundle\n",
+                preset.platform, project_name);
     if (gcb_build_project_runtime(request->project_dir, template_dir, project_name, output_dir) != 0)
-        return build_error(error, error_size, gcb_last_error());
+        return export_fail(request->project_dir, error, error_size, gcb_last_error());
+    export_logf(request->project_dir, "[Export] Bundle written: %s\n", output_bundle);
     if (!browser_export) {
         if (path_join(output_exe, sizeof(output_exe), output_dir, project_name) != 0 ||
             strlen(output_exe) + strlen(output_ext) >= sizeof(output_exe))
-            return build_error(error, error_size, "export executable path is too long");
+            return export_fail(request->project_dir, error, error_size, "export executable path is too long");
         strcat(output_exe, output_ext);
         if (copy_runtime_executable(runtime_exe, output_exe) != 0)
-            return build_error(error, error_size, "could not copy target export template executable");
+            return export_fail(request->project_dir, error, error_size, "could not copy target export template executable");
+        export_logf(request->project_dir, "[Export] Runtime executable copied: %s\n", output_exe);
 #ifdef _WIN32
         /* MinGW's float128 support loads quadmath dynamically. Keep the DLL
            beside the exported project executable so the Windows loader can
@@ -447,18 +499,20 @@ int gcl_export_project(const GclExportRequest *request,
                           template_dir, "libquadmath-0.dll") != 0 ||
                 path_join(quadmath_output, sizeof(quadmath_output),
                           output_dir, "libquadmath-0.dll") != 0)
-                return build_error(error, error_size, "quadmath runtime path is too long");
+                return export_fail(request->project_dir, error, error_size, "quadmath runtime path is too long");
             FILE *quadmath_file = fopen(quadmath_template, "rb");
             if (quadmath_file) {
                 fclose(quadmath_file);
                 if (copy_runtime_executable(quadmath_template, quadmath_output) != 0)
-                    return build_error(error, error_size, "could not copy Windows quadmath runtime");
+                    return export_fail(request->project_dir, error, error_size, "could not copy Windows quadmath runtime");
             }
         }
 #endif
+        export_logf(request->project_dir, "[Export] Complete: %s (%s, %s)\n", project_name, preset.platform, preset.architecture);
         printf("Exported %s (%s, %s)\n", project_name, preset.platform, preset.architecture);
         printf("  executable: %s\n  bundle: %s\n", output_exe, output_bundle);
     } else {
+        export_logf(request->project_dir, "[Export] Complete: %s (browser, %s)\n", project_name, preset.architecture);
         printf("Exported %s (browser, %s)\n", project_name, preset.architecture);
         printf("  page: %s/index.html\n  bundle: %s\n", output_dir, output_bundle);
     }

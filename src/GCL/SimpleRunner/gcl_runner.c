@@ -108,7 +108,7 @@ static const char *g_err_hint;
    Keep a small stack of signal guards so a native callback that re-enters GCL
    does not overwrite its caller's recovery point. Faults are fatal to the
    current GCL run: never resume the script after native state may be damaged. */
-#ifndef _WIN32
+#if !defined(_WIN32) && !defined(__EMSCRIPTEN__)
 #define GCL_NATIVE_GUARD_MAX 32
 typedef struct {
     sigjmp_buf jump;
@@ -283,7 +283,7 @@ static void runtime_errorcf(GclDiagCode code, GclSpan span, const char *fmt, ...
     error_capture(msg, code, span, 0);
 }
 
-#ifndef _WIN32
+#if !defined(_WIN32) && !defined(__EMSCRIPTEN__)
 static void native_signal_handler(int sig) {
     sig_atomic_t depth = g_native_guard_depth;
     if (depth > 0 && depth <= GCL_NATIVE_GUARD_MAX)
@@ -331,7 +331,7 @@ static double native_invoke(GclSpan span, const char *module,
                             int argc, const char **argv) {
     if (!fn || g_native_faulted) return 0.0;
     if (span.line <= 0) span = g_current_stmt_span;
-#ifndef _WIN32
+#if !defined(_WIN32) && !defined(__EMSCRIPTEN__)
     sig_atomic_t depth = g_native_guard_depth;
     if (depth >= GCL_NATIVE_GUARD_MAX) {
         g_native_faulted = 1;
@@ -2238,6 +2238,77 @@ static double call_native_member(GclSpan call_span, const char *module_name,
     return 0.0;
 #endif
 
+#ifdef __EMSCRIPTEN__
+/* Browser builds link modules into the runtime, sharing one Raylib instance. */
+#define GCL_BUILTIN_DECL(name) extern const GclNativeEntry *gcl_##name##_get_functions(int *)
+GCL_BUILTIN_DECL(math);
+GCL_BUILTIN_DECL(stdio);
+#ifdef GCL_BROWSER_GRAPHICS
+GCL_BUILTIN_DECL(raylib);
+GCL_BUILTIN_DECL(raygui);
+GCL_BUILTIN_DECL(raylibfps);
+GCL_BUILTIN_DECL(raylibsimplecollision);
+GCL_BUILTIN_DECL(raylibsimplemesh);
+GCL_BUILTIN_DECL(raylibshader);
+GCL_BUILTIN_DECL(raylibsimplelight);
+GCL_BUILTIN_DECL(raylibskybox);
+GCL_BUILTIN_DECL(raylibfog);
+GCL_BUILTIN_DECL(raylibsimplewater);
+GCL_BUILTIN_DECL(raylibrender);
+GCL_BUILTIN_DECL(voxel);
+extern void gcl_module_set_host(const GclHostApi *);
+extern void gcl_module_tick(const GclHostApi *);
+#endif
+#ifdef GCL_BROWSER_BOX3D
+GCL_BUILTIN_DECL(box3d);
+#endif
+#undef GCL_BUILTIN_DECL
+
+static NativeModule *browser_native_load(GclEnv *env, const char *name) {
+    static const struct {
+        const char *name;
+        GclModuleGetFunctions get_functions;
+    } modules[] = {
+        { "Math", gcl_math_get_functions }, { "Stdio", gcl_stdio_get_functions },
+#ifdef GCL_BROWSER_GRAPHICS
+        { "Raylib", gcl_raylib_get_functions }, { "Raygui", gcl_raygui_get_functions },
+        { "RaylibFPS", gcl_raylibfps_get_functions },
+        { "RaylibSimpleCollision", gcl_raylibsimplecollision_get_functions },
+        { "RaylibSimpleMesh", gcl_raylibsimplemesh_get_functions },
+        { "RaylibShader", gcl_raylibshader_get_functions },
+        { "RaylibSimpleLight", gcl_raylibsimplelight_get_functions },
+        { "RaylibSkybox", gcl_raylibskybox_get_functions },
+        { "RaylibFOG", gcl_raylibfog_get_functions },
+        { "RaylibSimpleWater", gcl_raylibsimplewater_get_functions },
+        { "RaylibRender", gcl_raylibrender_get_functions },
+        { "Voxel", gcl_voxel_get_functions },
+#endif
+#ifdef GCL_BROWSER_BOX3D
+        { "Box3D", gcl_box3d_get_functions },
+#endif
+    };
+    for (size_t i = 0; i < sizeof(modules) / sizeof(modules[0]); ++i) {
+        if (!module_name_equals(name, modules[i].name)) continue;
+        NativeModule *m = (NativeModule *)calloc(1, sizeof(*m));
+        if (!m) return NULL;
+        m->name = strdup(modules[i].name);
+        if (!m->name) { free(m); return NULL; }
+        m->entries = modules[i].get_functions(&m->entry_count);
+#ifdef GCL_BROWSER_GRAPHICS
+        if (module_name_equals(name, "Raylib")) {
+            gcl_module_set_host(&g_host_api);
+            if (g_tick_count < GCL_MAX_TICK_MODULES)
+                g_tick_fns[g_tick_count++] = gcl_module_tick;
+        }
+#endif
+        m->next = env->modules;
+        env->modules = m;
+        return m;
+    }
+    return NULL;
+}
+#endif
+
 /* Load a module: #native <Name> — in the order exe/Library, base_dir/Library, cwd/Library, PATH */
 static NativeModule *native_load(GclEnv *env, const char *name) {
     /* Module names are identifiers, never filesystem paths. */
@@ -2248,6 +2319,9 @@ static NativeModule *native_load(GclEnv *env, const char *name) {
               (i > 0 && ch >= '0' && ch <= '9'))) return NULL;
     }
     if (native_find(env, name)) return native_find(env, name);
+#ifdef __EMSCRIPTEN__
+    return browser_native_load(env, name);
+#endif
     char path[4096];
     const char *dll_ext = "dll";
 #ifdef _WIN32
@@ -2334,7 +2408,12 @@ static NativeModule *native_load(GclEnv *env, const char *name) {
        NULL, which is exactly how the FPS demo came to load its models from the
        wrong directory on Linux while working on Windows. */
     m->handle = dlopen(path, RTLD_LAZY | RTLD_GLOBAL);
-    if (!m->handle) { free(m->name); free(m); return NULL; }
+    if (!m->handle) {
+        const char *reason = dlerror();
+        fprintf(stderr, "GCL: could not load native module '%s' from '%s': %s\n",
+                name, path, reason ? reason : "unknown loader error");
+        free(m->name); free(m); return NULL;
+    }
 #endif
     /* Export name: gcl_<name>_get_functions — convert to lowercase */
     char export_name[256];
@@ -5297,7 +5376,7 @@ int gcl_run_program(GclProgram *prog,
     g_try_depth = 0;
     g_current_stmt_span = span_none();
     g_native_faulted = 0;
-#ifndef _WIN32
+#if !defined(_WIN32) && !defined(__EMSCRIPTEN__)
     if (!native_handlers_install()) {
         runtime_errorf(span_none(),
                        "GCL could not install native fault handlers; refusing to run without native crash diagnostics");
@@ -5379,7 +5458,7 @@ int gcl_run_program(GclProgram *prog,
                 runtime_errorf(span_of_stmt(s), "top-level statement %d (kind=%d) returned error",
                                i, (int)(s ? s->kind : (GclStmtKind)-1));
             cleanup_active_env(&env);
-#ifndef _WIN32
+#if !defined(_WIN32) && !defined(__EMSCRIPTEN__)
             native_handlers_restore();
 #endif
             /* DIKKAT: bu satir eskiden `gcl_debug` kapisi OLMADAN basiliyordu.
@@ -5392,7 +5471,7 @@ int gcl_run_program(GclProgram *prog,
         }
         if (g_native_faulted) {
             cleanup_active_env(&env);
-#ifndef _WIN32
+#if !defined(_WIN32) && !defined(__EMSCRIPTEN__)
             native_handlers_restore();
 #endif
             return 1;
@@ -5428,7 +5507,7 @@ int gcl_run_program(GclProgram *prog,
 
     if (g_native_faulted) {
         cleanup_active_env(&env);
-#ifndef _WIN32
+#if !defined(_WIN32) && !defined(__EMSCRIPTEN__)
         native_handlers_restore();
 #endif
         return 1;
@@ -5439,7 +5518,7 @@ int gcl_run_program(GclProgram *prog,
     defers_run_frame(&r, top_defer_mark);
 
     cleanup_active_env(&env);
-#ifndef _WIN32
+#if !defined(_WIN32) && !defined(__EMSCRIPTEN__)
     native_handlers_restore();
 #endif
     /* B17 — yakalanmamis runtime hatasi varsa exit code ≠ 0. Eskiden her hata

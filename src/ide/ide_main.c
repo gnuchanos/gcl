@@ -682,6 +682,8 @@ int gcl_ide_run(const char *path) {
     memset(&ed, 0, sizeof(ed));
 
     gcl_ide_settings_load(&ed.settings);
+    memcpy(ed.export_template_zip, ed.settings.export_template_zip,
+           sizeof(ed.export_template_zip));
     ed.settings_font = ed.settings.font_size;
     ed.settings_theme = ed.settings.theme_index;
     ed.theme = gcl_ide_theme_get(ed.settings.theme_index);

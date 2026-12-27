@@ -1354,6 +1354,16 @@ int main(int argc, char **argv) {
         return 0;
     }
 
+#ifndef GCL_SKIP_BUNDLE
+    if (argc >= 2 && strcmp(argv[1], "-bundle") == 0) {
+        if (argc != 3) {
+            fprintf(stderr, "usage: gcl -bundle file.gcBundle\n");
+            return 2;
+        }
+        return run_bundle_program(argv[2]);
+    }
+#endif
+
     if (argc < 2) {
         /* A built project exe (a copy of gcl.exe): if there is a *.gcBundle next
            to it, run main.gcsf from the bundle — it does NOT start the IDE.

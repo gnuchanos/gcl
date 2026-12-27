@@ -18,32 +18,37 @@
   <script>
     const bundleName = "@@GCL_BUNDLE_NAME@@";
     const output = document.getElementById("gcl-output");
+    const append = text => { output.textContent += text + "\n"; };
+    window.addEventListener("error", event => {
+      if (event.message) output.textContent = "GCL runtime error: " + event.message;
+    });
+    window.addEventListener("unhandledrejection", event => {
+      output.textContent = "GCL runtime error: " + String(event.reason);
+    });
     fetch(bundleName)
       .then(response => {
-        if (!response.ok) throw new Error("Could not load " + bundleName);
+        if (!response.ok) throw new Error("Could not load " + bundleName + " (" + response.status + ")");
         return response.arrayBuffer();
       })
       .then(bundle => {
         window.Module = {
           canvas: document.getElementById("canvas"),
+          arguments: ["-bundle", "/" + bundleName],
           preRun: [function () {
             Module.FS.chdir("/");
             Module.FS.writeFile("/" + bundleName, new Uint8Array(bundle));
           }],
-          print: text => { output.textContent += text + "
-"; },
-          printErr: text => { output.textContent += text + "
-"; }
+          onRuntimeInitialized: () => { output.textContent = ""; },
+          onAbort: reason => { output.textContent = "GCL runtime aborted: " + reason; },
+          print: append,
+          printErr: append
         };
         const script = document.createElement("script");
         script.src = "gcl.js";
-        script.onerror = () => { output.textContent += "Could not load gcl.js
-"; };
+        script.onerror = () => { output.textContent = "Could not load gcl.js"; };
         document.body.appendChild(script);
       })
-      .catch(error => {
-        output.textContent = error.message;
-      });
+      .catch(error => { output.textContent = error.message; });
   </script>
 </body>
 </html>

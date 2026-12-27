@@ -1208,6 +1208,9 @@ static double fn_GetWindowScaleDPI(int argc,const char**argv){(void)argc;(void)a
 static double fn_GetMonitorName(int argc,const char**argv){
     const char *s=GetMonitorName(ii(argv[0])); if(s){snprintf(g_str,sizeof(g_str),"%s",s);} else g_str[0]=0; return 0.0;
 }
+static double fn_SetClipboardImage(int argc,const char**argv){
+    return argc > 0 && SetClipboardImage(get_img(ii(argv[0]))) ? 1.0 : 0.0;
+}
 static double fn_SetClipboardText(int argc,const char**argv){ SetClipboardText(ss(argv[0])); return 0.0; }
 static double fn_GetClipboardText(int argc,const char**argv){
     const char *s=GetClipboardText(); if(s){snprintf(g_str,sizeof(g_str),"%s",s);} else g_str[0]=0; return 0.0;
@@ -2172,6 +2175,7 @@ ENUM_FN(CUBEMAP_LAYOUT_LINE_VERTICAL,CUBEMAP_LAYOUT_LINE_VERTICAL)
 ENUM_FN(CUBEMAP_LAYOUT_LINE_HORIZONTAL,CUBEMAP_LAYOUT_LINE_HORIZONTAL)
 ENUM_FN(CUBEMAP_LAYOUT_CROSS_THREE_BY_FOUR,CUBEMAP_LAYOUT_CROSS_THREE_BY_FOUR)
 ENUM_FN(CUBEMAP_LAYOUT_CROSS_FOUR_BY_THREE,CUBEMAP_LAYOUT_CROSS_FOUR_BY_THREE)
+ENUM_FN(CUBEMAP_LAYOUT_PANORAMA,CUBEMAP_LAYOUT_PANORAMA)
 
 ENUM_FN(FONT_DEFAULT,FONT_DEFAULT)
 ENUM_FN(FONT_BITMAP,FONT_BITMAP)
@@ -3877,7 +3881,7 @@ static const GclNativeEntry g_entries[] = {
     E(SetWindowFocused),E(GetWindowHandle),E(GetScreenWidth),E(GetScreenHeight),E(GetRenderWidth),E(GetRenderHeight),
     E(GetMonitorCount),E(GetCurrentMonitor),E(GetMonitorPosition),E(GetMonitorWidth),E(GetMonitorHeight),
     E(GetMonitorPhysicalWidth),E(GetMonitorPhysicalHeight),E(GetMonitorRefreshRate),E(GetWindowPosition),
-    E(GetWindowScaleDPI),E(GetMonitorName),E(SetClipboardText),E(GetClipboardText),E(GetClipboardImage),
+    E(GetWindowScaleDPI),E(GetMonitorName),E(SetClipboardText),E(GetClipboardText),E(SetClipboardImage),E(GetClipboardImage),
     E(EnableEventWaiting),E(DisableEventWaiting),
 
     /* Cursor */
@@ -4018,7 +4022,7 @@ static const GclNativeEntry g_entries[] = {
     E(TEXTURE_FILTER_ANISOTROPIC_4X),E(TEXTURE_FILTER_ANISOTROPIC_8X),E(TEXTURE_FILTER_ANISOTROPIC_16X),
     E(TEXTURE_WRAP_REPEAT),E(TEXTURE_WRAP_CLAMP),E(TEXTURE_WRAP_MIRROR_REPEAT),E(TEXTURE_WRAP_MIRROR_CLAMP),
     E(CUBEMAP_LAYOUT_AUTO_DETECT),E(CUBEMAP_LAYOUT_LINE_VERTICAL),E(CUBEMAP_LAYOUT_LINE_HORIZONTAL),
-    E(CUBEMAP_LAYOUT_CROSS_THREE_BY_FOUR),E(CUBEMAP_LAYOUT_CROSS_FOUR_BY_THREE),
+    E(CUBEMAP_LAYOUT_CROSS_THREE_BY_FOUR),E(CUBEMAP_LAYOUT_CROSS_FOUR_BY_THREE),E(CUBEMAP_LAYOUT_PANORAMA),
     E(FONT_DEFAULT),E(FONT_BITMAP),E(FONT_SDF),
 
     /* Blend modes */

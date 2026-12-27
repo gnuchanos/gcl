@@ -6,7 +6,8 @@ on:
 
 jobs:
   linux:
-    runs-on: ubuntu-latest
+    # Build against an older glibc for compatibility with newer distributions.
+    runs-on: ubuntu-22.04
     steps:
       - uses: actions/checkout@v4
       - name: Install graphics development libraries
@@ -157,8 +158,10 @@ jobs:
             gcl-template-windows-x86_64-${{ steps.version.outputs.version }}.zip
             gcl-template-browser-wasm32-${{ steps.version.outputs.version }}.zip
 
-      - name: Add Browser template to existing release
+      - name: Update templates on existing release
         if: steps.check.outputs.exists == 'true'
         env:
           GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
-        run: gh release upload "v${{ steps.version.outputs.version }}" "gcl-template-browser-wasm32-${{ steps.version.outputs.version }}.zip" --clobber
+        run: |
+          version="${{ steps.version.outputs.version }}"
+          gh release upload "v$version" "gcl-template-linux-x86_64-$version.zip" "gcl-template-windows-x86_64-$version.zip" "gcl-template-browser-wasm32-$version.zip" --clobber

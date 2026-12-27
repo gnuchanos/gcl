@@ -61,7 +61,7 @@ static const char *gcl_Raylib_types[] = {
     "GetScreenHeight","GetRenderWidth","GetRenderHeight","GetMonitorCount","GetCurrentMonitor",
     "GetMonitorPosition","GetMonitorWidth","GetMonitorHeight","GetMonitorPhysicalWidth","GetMonitorPhysicalHeight",
     "GetMonitorRefreshRate","GetWindowPosition","GetWindowScaleDPI","GetMonitorName","SetClipboardText",
-    "GetClipboardText","GetClipboardImage","EnableEventWaiting","DisableEventWaiting","ShowCursor",
+    "GetClipboardText","SetClipboardImage","GetClipboardImage","EnableEventWaiting","DisableEventWaiting","ShowCursor",
     "HideCursor","IsCursorHidden","EnableCursor","DisableCursor","IsCursorOnScreen",
     "ClearBackground","BeginDrawing","EndDrawing","BeginMode2D","EndMode2D",
     "BeginMode3D","EndMode3D","BeginTextureMode","EndTextureMode","BeginShaderMode",

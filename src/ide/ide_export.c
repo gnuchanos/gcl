@@ -36,8 +36,8 @@ static int template_valid(const char *path, int target) {
     char item[4096];
     if (!path || !path[0]) return 0;
     if (target == 2) {
-        const char *files[] = { "index.html", "gcl.js", "gcl.wasm" };
-        for (int i = 0; i < 3; ++i) {
+        const char *files[] = { "index.html", "gcl.js", "gcl.wasm", "Library/browser-modules.txt" };
+        for (size_t i = 0; i < sizeof(files) / sizeof(files[0]); ++i) {
             if (snprintf(item, sizeof(item), "%s/%s", path, files[i]) >= (int)sizeof(item) ||
                 !is_file(item)) return 0;
         }
@@ -192,10 +192,17 @@ static int load_template_zip(Editor *ed, const char *zip_path) {
                  "ZIP does not contain a valid %s template", export_labels[ed->export_target]);
         return 0;
     }
-    snprintf(ed->export_template_zip[ed->export_target],
-             sizeof(ed->export_template_zip[ed->export_target]), "%s", zip_path);
+    if (zip_path != ed->export_template_zip[ed->export_target])
+        snprintf(ed->export_template_zip[ed->export_target],
+                 sizeof(ed->export_template_zip[ed->export_target]), "%s", zip_path);
+    snprintf(ed->settings.export_template_zip[ed->export_target],
+             sizeof(ed->settings.export_template_zip[ed->export_target]), "%s",
+             ed->export_template_zip[ed->export_target]);
+    int saved = gcl_ide_settings_save(&ed->settings) == 0;
     snprintf(ed->export_status, sizeof(ed->export_status),
-             "%s template ZIP selected and extracted", export_labels[ed->export_target]);
+             saved ? "%s template ZIP selected and saved"
+                   : "%s template ZIP selected; settings save failed",
+             export_labels[ed->export_target]);
     return 1;
 }
 
@@ -274,6 +281,43 @@ void ide_export_open(Editor *ed) {
         discover_template(ed);
 }
 
+static void show_export_log(Editor *ed, const char *fallback) {
+    char path[4096];
+    char line[2048];
+    FILE *file;
+    int in_latest_export = 0;
+    if (!ed || snprintf(path, sizeof(path), "%s/project.gclog", ed->current_project) >= (int)sizeof(path)) {
+        if (ed) snprintf(ed->output, sizeof(ed->output), "%s", fallback ? fallback : "Export finished.");
+        return;
+    }
+    file = fopen(path, "rb");
+    if (!file) {
+        snprintf(ed->output, sizeof(ed->output), "%s\nLog: %s", fallback ? fallback : "Export finished.", path);
+        return;
+    }
+    ed->output[0] = '\0';
+    ed->output_len = 0;
+    while (fgets(line, sizeof(line), file)) {
+        if (strncmp(line, "=== Export started:", 19) == 0) {
+            in_latest_export = 1;
+            ed->output[0] = '\0';
+            ed->output_len = 0;
+        }
+        if (!in_latest_export) continue;
+        size_t length = strlen(line);
+        if (length > sizeof(ed->output) - ed->output_len - 1)
+            length = sizeof(ed->output) - ed->output_len - 1;
+        memcpy(ed->output + ed->output_len, line, length);
+        ed->output_len += length;
+        ed->output[ed->output_len] = '\0';
+        if (ed->output_len + 1 >= sizeof(ed->output)) break;
+    }
+    fclose(file);
+    if (!ed->output_len)
+        snprintf(ed->output, sizeof(ed->output), "%s\nLog: %s", fallback ? fallback : "Export finished.", path);
+    ed->output_len = strlen(ed->output);
+}
+
 static const char *export_zip_name(const char *path) {
     const char *slash = strrchr(path, '/');
     const char *backslash = strrchr(path, '\\');
@@ -290,7 +334,8 @@ static void export_build_target(Editor *ed, int target) {
         !template_valid(ed->export_template_dir, target)) {
         snprintf(ed->export_status, sizeof(ed->export_status),
                  "Select a valid %s template ZIP", export_labels[target]);
-        snprintf(ed->output, sizeof(ed->output), "%s\\n", ed->export_status);
+        snprintf(ed->output, sizeof(ed->output), "%s\nLog: %s/project.gclog\n",
+                 ed->export_status, ed->current_project);
         ed->output_len = strlen(ed->output);
         ed->output_visible = 1;
         return;
@@ -306,12 +351,10 @@ static void export_build_target(Editor *ed, int target) {
     if (gcl_export_project(&request, error, sizeof(error)) == 0) {
         snprintf(ed->export_status, sizeof(ed->export_status),
                  "%s export complete", export_labels[target]);
-        snprintf(ed->output, sizeof(ed->output),
-                 "Export completed for %s.\\nOutput: %s/.gcl_exports/%s\\n",
-                 export_labels[target], ed->current_project, export_presets[target]);
+        show_export_log(ed, ed->export_status);
     } else {
         snprintf(ed->export_status, sizeof(ed->export_status), "Export failed: %.440s", error);
-        snprintf(ed->output, sizeof(ed->output), "Export failed: %s\\n", error);
+        show_export_log(ed, ed->export_status);
     }
     ed->output_len = strlen(ed->output);
     ed->output_visible = 1;
