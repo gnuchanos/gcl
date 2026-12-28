@@ -485,7 +485,8 @@ GclContextKind gcl_complete_query(const char *file, const char *text,
 
     /* 1.5) Tanılar (§5.4): popup durumundan BAĞIMSIZ — imleç printf
        argümanlarında/kapanışında olsa da {} denetimi yapılır. */
-    gcl_diag_check_printf(text, text_len, cursor, out);
+    gcl_diag_check_semantic(text, text_len, cursor, out);
+    if (!out->have_diagnostic) gcl_diag_check_printf(text, text_len, cursor, out);
 
     if (ctx.kind == CTX_NONE) {
         out->suppressed = 1;

@@ -44,6 +44,7 @@ set(GCL_CORE
     src/SharedPipeline/gcl_diag.c
     src/SharedPipeline/gcl_lexer.c
     src/SharedPipeline/gcl_parser.c
+    src/SharedPipeline/gcl_semantic.c
     src/SharedPipeline/gcl_native_types.c
     src/GCL/SimpleRunner/gcl_runner.c
     src/GCL/SimpleRunner/gcl_value_types.c
@@ -59,7 +60,17 @@ if(WIN32 AND MINGW)
     get_filename_component(GCL_MINGW_BIN_DIR "${CMAKE_C_COMPILER}" DIRECTORY)
     find_file(GCL_QUADMATH_DLL NAMES libquadmath-0.dll
         PATHS "${GCL_MINGW_BIN_DIR}" NO_DEFAULT_PATH)
+    # Ship shared MinGW runtime dependencies beside the exported executable.
+    set(GCL_MINGW_RUNTIME_DLLS "")
+    foreach(runtime_name libgcc_s_seh-1.dll libstdc++-6.dll libwinpthread-1.dll
+                         libquadmath-0.dll libgfortran-5.dll libssp-0.dll libgomp-1.dll)
+        if(EXISTS "${GCL_MINGW_BIN_DIR}/${runtime_name}")
+            list(APPEND GCL_MINGW_RUNTIME_DLLS "${GCL_MINGW_BIN_DIR}/${runtime_name}")
+        endif()
+    endforeach()
     if(GCL_QUADMATH_DLL)
+        list(APPEND GCL_MINGW_RUNTIME_DLLS "${GCL_QUADMATH_DLL}")
+        list(REMOVE_DUPLICATES GCL_MINGW_RUNTIME_DLLS)
         add_custom_command(TARGET gcl POST_BUILD
             COMMAND "${CMAKE_COMMAND}" -E copy_if_different
                 "${GCL_QUADMATH_DLL}" "${CMAKE_RUNTIME_OUTPUT_DIRECTORY}/libquadmath-0.dll")
@@ -72,9 +83,14 @@ if(EMSCRIPTEN)
         "-sFORCE_FILESYSTEM=1"
         "-sEXPORTED_RUNTIME_METHODS=FS,ccall"
         "-sALLOW_MEMORY_GROWTH=1"
-        "-sASYNCIFY=1")
+        "-sASYNCIFY=1"
+        "-sSTACK_SIZE=2097152")
 endif()
 target_link_libraries(gcl PRIVATE ${CMAKE_DL_LIBS})
+if(UNIX AND NOT EMSCRIPTEN)
+    find_package(Threads REQUIRED)
+    target_link_libraries(gcl PRIVATE Threads::Threads)
+endif()
 if(UNIX)
     target_link_libraries(gcl PRIVATE m)
 endif()
@@ -253,6 +269,9 @@ if(GCL_GRAPHICS)
         src/complete/complete_scope.c
         src/complete/complete_type.c
         src/SharedPipeline/gcl_native_types.c
+        src/SharedPipeline/gcl_lexer.c src/SharedPipeline/gcl_parser.c
+        src/SharedPipeline/gcl_error.c src/SharedPipeline/gcl_diag.c
+        src/SharedPipeline/gcl_source.c src/SharedPipeline/gcl_semantic.c
         src/complete/complete_native.c
         src/complete/complete_native_db.c
         src/complete/complete_project.c
@@ -285,6 +304,8 @@ if(BUILD_TESTING)
     add_executable(test_complete src/tests/test_complete.c
         src/complete/gcl_complete.c src/complete/complete_context.c src/complete/complete_scope.c
         src/complete/complete_type.c src/SharedPipeline/gcl_native_types.c src/complete/complete_native.c
+        src/SharedPipeline/gcl_lexer.c src/SharedPipeline/gcl_parser.c src/SharedPipeline/gcl_error.c
+        src/SharedPipeline/gcl_diag.c src/SharedPipeline/gcl_source.c src/SharedPipeline/gcl_semantic.c
         src/complete/complete_native_db.c src/complete/complete_project.c src/complete/complete_rank.c
         src/complete/complete_index.c src/complete/complete_diag.c)
     add_executable(test_gcbundle_paths src/tests/test_gcbundle_paths.c src/build/gcbundle_reader.c)
@@ -300,6 +321,9 @@ if(BUILD_TESTING)
     list(REMOVE_ITEM GCL_TEST_CORE src/gcl_main.c)
     add_executable(test_build_safety src/tests/test_build_safety.c ${GCL_TEST_CORE} "${CMAKE_BINARY_DIR}/icon_data.c")
     target_link_libraries(test_build_safety PRIVATE ${CMAKE_DL_LIBS})
+    if(UNIX AND NOT EMSCRIPTEN)
+        target_link_libraries(test_build_safety PRIVATE Threads::Threads)
+    endif()
     if(WIN32)
         target_link_libraries(test_build_safety PRIVATE winmm gdi32 opengl32 user32 shell32 comdlg32 ole32)
     endif()
@@ -308,6 +332,7 @@ if(BUILD_TESTING)
     endif()
     add_test(NAME test_build_safety COMMAND test_build_safety)
     set_tests_properties(test_build_safety PROPERTIES WORKING_DIRECTORY "${GCL_TEST_WORK}")
+    add_test(NAME semantic_regressions COMMAND "${CMAKE_COMMAND}" "-DGCL=$<TARGET_FILE:gcl>" "-DTEST_DIR=${CMAKE_BINARY_DIR}/semantic" -P "${CMAKE_CURRENT_SOURCE_DIR}/src/tests/semantic.cmake")
     add_test(NAME pipeline_regressions COMMAND "${CMAKE_COMMAND}" "-DGCL=$<TARGET_FILE:gcl>" "-DTEST_DIR=${CMAKE_BINARY_DIR}/pipeline" -P "${CMAKE_CURRENT_SOURCE_DIR}/src/tests/pipeline.cmake")
     if(WIN32 AND NOT GCL_QUADMATH_DLL)
         set(GCL_SKIP_FLOAT128_TEST TRUE)
@@ -341,8 +366,8 @@ endif()
 
 # Preserve the runtime directory layout expected by the GCL loader.
 install(TARGETS gcl RUNTIME DESTINATION .)
-if(GCL_QUADMATH_DLL)
-    install(FILES "${GCL_QUADMATH_DLL}" DESTINATION .)
+if(GCL_MINGW_RUNTIME_DLLS)
+    install(FILES ${GCL_MINGW_RUNTIME_DLLS} DESTINATION .)
 endif()
 if(EMSCRIPTEN)
     install(FILES "${CMAKE_RUNTIME_OUTPUT_DIRECTORY}/gcl.wasm" DESTINATION .)
@@ -354,6 +379,7 @@ if(EMSCRIPTEN)
     file(WRITE "${browser_manifest}" "gcl-browser-builtins-v1\n")
     install(FILES "${browser_manifest}" DESTINATION Library)
 else()
+    set(native_template_modules Math Stdio)
     install(TARGETS Math Stdio
         RUNTIME DESTINATION Library LIBRARY DESTINATION Library ARCHIVE DESTINATION Library)
     if(GCL_GRAPHICS)
@@ -362,12 +388,28 @@ else()
         if(TARGET Box3D)
             list(APPEND graphics_targets Box3D)
         endif()
+        list(APPEND native_template_modules ${graphics_targets})
         install(TARGETS ${graphics_targets}
             RUNTIME DESTINATION Library LIBRARY DESTINATION Library ARCHIVE DESTINATION Library)
         if(TARGET ide)
             install(TARGETS ide RUNTIME DESTINATION Programs LIBRARY DESTINATION Programs)
         endif()
     endif()
+endif()
+if(NOT EMSCRIPTEN)
+    if(WIN32)
+        set(native_extension dll)
+    elseif(APPLE)
+        set(native_extension dylib)
+    else()
+        set(native_extension so)
+    endif()
+    set(native_manifest "${CMAKE_BINARY_DIR}/native-modules.txt")
+    file(WRITE "${native_manifest}" "gcl-native-template-v1\n")
+    foreach(module IN LISTS native_template_modules)
+        file(APPEND "${native_manifest}" "${module}.${native_extension}\n")
+    endforeach()
+    install(FILES "${native_manifest}" DESTINATION Library)
 endif()
 if(GCL_GRAPHICS)
     install(FILES src/ide/docs/gcl.txt DESTINATION assets/docs)

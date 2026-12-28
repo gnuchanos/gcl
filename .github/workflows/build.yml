@@ -20,6 +20,10 @@ jobs:
         run: cmake --build build --parallel
       - name: Stage Linux export template
         run: cmake --install build --prefix templates/linux-x86_64
+      - name: Validate Linux export template
+        run: |
+          test -s templates/linux-x86_64/Library/native-modules.txt
+          build/bin/gcl -validate-template templates/linux-x86_64 linux x86_64
       - name: Test
         run: ctest --test-dir build --output-on-failure
       - uses: actions/upload-artifact@v4
@@ -54,6 +58,10 @@ jobs:
         run: cmake --build build --parallel
       - name: Stage Windows export template
         run: cmake --install build --prefix templates/windows-x86_64
+      - name: Validate Windows export template
+        run: |
+          test -s templates/windows-x86_64/Library/native-modules.txt
+          build/bin/gcl.exe -validate-template templates/windows-x86_64 windows x86_64
       - name: Test
         run: ctest --test-dir build --output-on-failure
       - uses: actions/upload-artifact@v4
@@ -80,6 +88,16 @@ jobs:
         run: cmake --build build --parallel
       - name: Stage Browser export template
         run: cmake --install build --prefix templates/browser-wasm32
+      - name: Validate browser export template
+        run: |
+          python3 - <<'PYTHON'
+          from pathlib import Path
+          root = Path("templates/browser-wasm32")
+          assert (root / "gcl.wasm").read_bytes()[:8] == b"\0asm\1\0\0\0"
+          assert (root / "gcl.js").stat().st_size > 0
+          assert "@@GCL_BUNDLE_NAME@@" in (root / "index.html").read_text()
+          assert (root / "Library/browser-modules.txt").read_text().strip() == "gcl-browser-builtins-v1"
+          PYTHON
       - uses: actions/upload-artifact@v4
         with:
           name: gcl-template-browser-wasm32
@@ -87,6 +105,7 @@ jobs:
           if-no-files-found: error
   release:
     name: Release
+    if: github.event_name != 'pull_request' && github.ref == format('refs/heads/{0}', github.event.repository.default_branch)
     # Publish only after every platform template has built successfully.
     needs: [linux, windows, browser]
     runs-on: ubuntu-latest
@@ -116,6 +135,13 @@ jobs:
         uses: actions/download-artifact@v4
         with:
           path: artifacts
+
+      - name: Validate all staged templates
+        run: |
+          chmod +x artifacts/gcl-linux/gcl
+          artifacts/gcl-linux/gcl -validate-template artifacts/gcl-template-linux-x86_64 linux x86_64
+          artifacts/gcl-linux/gcl -validate-template artifacts/gcl-template-windows-x86_64 windows x86_64
+          artifacts/gcl-linux/gcl -validate-template artifacts/gcl-template-browser-wasm32 browser wasm32
 
       # upload-artifact stores a whole tree, so these arrive as directories.
       # They are packaged here so the release carries two full trees, one per

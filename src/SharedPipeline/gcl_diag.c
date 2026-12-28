@@ -207,7 +207,11 @@ GclDiagCode gcl_diag_code_from_string(const char *s) {
         (s[2] == 'L' || s[2] == 'l')) s += 3;
     if (*s < '0' || *s > '9') return GCL_E_NONE;
     int v = 0;
-    while (*s >= '0' && *s <= '9') { v = v * 10 + (*s - '0'); s++; }
+    while (*s >= '0' && *s <= '9') {
+        if (v > 499) return GCL_E_NONE;
+        v = v * 10 + (*s - '0');
+        s++;
+    }
     /* Accept both "GCL2001" (the printed form) and the bare "2001". */
     if (v >= 1000 && v <= 4999) return (GclDiagCode)v;
     return GCL_E_NONE;
@@ -261,6 +265,13 @@ const char *gcl_diag_code_title(GclDiagCode c) {
         case GCL_E_SEM_THROW:           return "an uncaught 'throw' stopped the run";
         case GCL_E_SEM_LOOP_CONTROL:    return "'break'/'continue' outside its loop";
         case GCL_E_SEM_CALL_DEPTH:      return "the call-depth limit was passed";
+        case GCL_E_SEM_NATIVE_LOAD:    return "native module could not be loaded";
+        case GCL_E_SEM_INDEX_TYPE:     return "array index must be a finite integer";
+        case GCL_E_SEM_NOT_INDEXABLE:  return "value cannot be indexed";
+        case GCL_E_SEM_NOT_STRUCT:     return "value has no struct members";
+        case GCL_E_SEM_INITIALIZER_SIZE: return "initializer exceeds array capacity";
+        case GCL_E_SEM_DUPLICATE_FUNCTION: return "duplicate function definition";
+        case GCL_E_SEM_DUPLICATE_PARAM: return "duplicate parameter name";
         /* preprocessor */
         case GCL_E_PP_INCLUDE_NOT_FOUND: return "included file was not found";
         case GCL_E_PP_UNTERMINATED_IF:   return "a conditional block is never closed";
@@ -329,12 +340,28 @@ const char *gcl_diag_code_help(GclDiagCode c) {
                    "struct/enum/typedef. Built-ins: char short int long float double void bool\n"
                    "gcChar, the sized int8..int128 / uint8..uint128 / float16..float128, and\n"
                    "'struct X' / 'enum X' / a typedef alias.";
+        case GCL_E_SEM_DUPLICATE_FUNCTION:
+            return "Give each function a unique name. GCL does not overload functions by parameter type.";
+        case GCL_E_SEM_DUPLICATE_PARAM:
+            return "Give each parameter a unique name within its function.";
+        case GCL_E_SEM_INITIALIZER_SIZE:
+            return "The initializer must fit the declared array capacity. Increase the size or remove elements.";
+        case GCL_E_SEM_NOT_INDEXABLE:
+            return "Index an array or string with an integer index. Check the declared type.";
+        case GCL_E_SEM_NOT_STRUCT:
+            return "The value before '.' must be a struct with the requested member.";
+        case GCL_E_SEM_INDEX_TYPE:
+            return "Array indices must be finite integers in the supported index range.\n"
+                   "Check the calculation producing the index before accessing the array.";
+        case GCL_E_SEM_NATIVE_LOAD:
+            return "Check that the module and its dependencies match the runtime's platform\n"
+                   "and architecture. Rebuild the export template if the module ABI differs.";
         case GCL_E_SEM_UNKNOWN_MODULE:
             return "The module was never loaded. Add the matching '#native <Name>' line at the\n"
                    "top of the file, e.g. '#native <Stdio>', '#native <Math>', '#native <Raylib>'.";
         case GCL_E_SEM_ASSIGN_CONST:
             return "A variable declared 'const' is read-only. GCL reports every assignment to\n"
-                   "it at run time; it is not checked while parsing.";
+                   "it during semantic validation when the binding is known, or at run time.";
         case GCL_E_SEM_BAD_ARRAY_SIZE:
             return "A 'char' array must know its capacity:\n"
                    "    char name[32];\n"
@@ -353,11 +380,9 @@ const char *gcl_diag_code_help(GclDiagCode c) {
                    "of a loop. Outside that context neither has anything to act on, so the\n"
                    "statement is reported instead of silently ending the enclosing block.";
         case GCL_E_SEM_CALL_DEPTH:
-            return "Every GCL function call runs on the native C stack, so the interpreter\n"
-                   "stops recursion at a fixed depth (8192 by default, 2048 on POSIX builds)\n"
-                   "and reports this instead of overflowing the stack. Raise the limit with\n"
-                   "the GCL_MAX_CALL_DEPTH environment variable, or make the recursion\n"
-                   "iterative.";
+            return "Recursive calls consume the interpreter's native stack. Inspect the\n"
+                   "call stack for a missing base case or unintended recursion.\n"
+                   "GCL_MAX_CALL_DEPTH can lower the platform limit.";
         case GCL_E_PP_INCLUDE_NOT_FOUND:
             return "The search order for '#include' is: the directory of the running file, then\n"
                    "<project>/include, then <project>/lib. '<x.gcsf>' and \"x.gcsf\" are\n"
@@ -439,6 +464,14 @@ static void diag_free_fields(GclDiag *d) {
     free(d->hint);
     for (int i = 0; i < d->related_count; i++) free(d->related[i].label);
     d->related_count = 0;
+    for (int i = 0; i < d->frame_count; ++i) {
+        free(d->frames[i].function);
+        free(d->frames[i].call_file);
+        free(d->frames[i].definition_file);
+    }
+    free(d->frames);
+    d->frames = NULL;
+    d->frame_count = d->frames_omitted = d->frame_gap_after = 0;
     d->file = d->message = d->note = d->hint = NULL;
 }
 
@@ -512,6 +545,32 @@ void gcl_diag_hint(GclDiag *d, const char *fmt, ...) {
     va_start(ap, fmt);
     set_str(&d->hint, fmt, ap);
     va_end(ap);
+}
+
+int gcl_diag_add_frame(GclDiag *d, GclDiagFrameKind kind, const char *function,
+                       const char *call_file, GclSpan call_span,
+                       const char *definition_file, GclSpan definition_span) {
+    if (!d || d->frame_count >= 128) return 0;
+    GclDiagFrame frame;
+    memset(&frame, 0, sizeof(frame));
+    frame.kind = kind;
+    frame.function = dup_str(function ? function : "<unknown>");
+    frame.call_file = dup_str(call_file);
+    frame.definition_file = dup_str(definition_file);
+    frame.call_span = call_span;
+    frame.definition_span = definition_span;
+    if (!frame.function || (call_file && !frame.call_file) ||
+        (definition_file && !frame.definition_file)) goto failed;
+    GclDiagFrame *grown = realloc(d->frames, (size_t)(d->frame_count + 1) * sizeof(*grown));
+    if (!grown) goto failed;
+    d->frames = grown;
+    d->frames[d->frame_count++] = frame;
+    return 1;
+failed:
+    free(frame.function);
+    free(frame.call_file);
+    free(frame.definition_file);
+    return 0;
 }
 
 void gcl_diag_relate(GclDiag *d, GclSpan span, const char *fmt, ...) {
@@ -692,6 +751,40 @@ static void render_diag(RenderSink *rs, const GclDiag *d,
             rs_printf(rs, "    %s= note: %s%s\n", c_note(), d->related[i].label, c_reset());
         emit_frame(rs, &loc, "      ");
     }
+
+    if (d->frame_count) {
+        rs_put(rs, "    = call stack (most recent call first):\n");
+        for (int i = 0; i < d->frame_count; ++i) {
+            if (d->frames_omitted && i == d->frame_gap_after)
+                rs_printf(rs, "      ... %d frame(s) omitted\n", d->frames_omitted);
+            const GclDiagFrame *f = &d->frames[i];
+            rs_printf(rs, "      %d. %s", i + 1, f->function ? f->function : "<unknown>");
+            if (f->call_file && f->call_span.line > 0)
+                rs_printf(rs, " called at %s:%d:%d", f->call_file,
+                          f->call_span.line, f->call_span.col > 0 ? f->call_span.col : 1);
+            else if (f->kind == GCL_FRAME_ENTRY)
+                rs_put(rs, " (program entry point)");
+            else if (f->kind == GCL_FRAME_CALLBACK)
+                rs_put(rs, " (native callback)");
+            else
+                rs_put(rs, " (call location unavailable)");
+            rs_putc(rs, '\n');
+            if (f->definition_file && f->definition_span.line > 0)
+                rs_printf(rs, "         defined at %s:%d:%d\n", f->definition_file,
+                          f->definition_span.line,
+                          f->definition_span.col > 0 ? f->definition_span.col : 1);
+            if (m && f->call_file && f->call_span.line > 0) {
+                int index = gcl_smap_find_file(m, f->call_file);
+                size_t length = 0;
+                const char *source = gcl_smap_file_text(m, index, &length);
+                ResolvedLoc loc = { f->call_file, source, length, f->call_span.line,
+                                    f->call_span.col, f->call_span.len, 1 };
+                emit_frame(rs, &loc, "           ");
+            }
+        }
+    }
+    if (d->frames_omitted && d->frame_gap_after >= d->frame_count)
+        rs_printf(rs, "      ... %d frame(s) omitted\n", d->frames_omitted);
 
     if (d->note)
         rs_printf(rs, "    %s= note: %s%s\n", c_note(), d->note, c_reset());

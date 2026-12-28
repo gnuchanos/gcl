@@ -8,6 +8,7 @@
 #include "gcl_simple_runner.h"
 #include "gcl_lexer.h"
 #include "gcl_parser.h"
+#include "gcl_semantic.h"
 #include "gcl_runner.h"
 #include "gcl_error.h"
 #include "gcl_diag.h"
@@ -1482,15 +1483,27 @@ static int run_source_terminated(const char *src, const char *file_name,
         pp_free(&pp);
         return -1;
     }
+    if (!gcl_validate_program(prog, &diags)) {
+        gcl_diag_list_print_mapped(stderr, &diags, &smap, src, strlen(src));
+        gcl_diag_list_free(&diags);
+        gcl_smap_free(&smap);
+        gcl_program_free(prog);
+        gcl_token_free(tokens);
+        free(processed);
+        pp_free(&pp);
+        return -1;
+    }
     /* Parsed clean: nothing to report, and nothing left to translate. The list
        is emptied either way, so a warning added by an earlier stage can never
        leak into the next run. */
     gcl_diag_list_free(&diags);
-    gcl_smap_free(&smap);
+    gcl_runtime_set_source(file_name, src, strlen(src), &smap);
 
     int rc = gcl_run_program(prog, base_dir, pp.native_modules, pp.native_count,
                              pp.extern_dlls, pp.extern_dll_count,
                              pp.extern_regs, pp.extern_reg_count, argc, argv);
+    gcl_runtime_set_source(NULL, NULL, 0, NULL);
+    gcl_smap_free(&smap);
     pp_free(&pp);
 
     gcl_program_free(prog);

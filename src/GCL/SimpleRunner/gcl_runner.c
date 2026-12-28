@@ -7,6 +7,9 @@
  *   struct/enum/typedef, user function definition and calls.
  */
 
+#if defined(__linux__) && !defined(_GNU_SOURCE)
+#define _GNU_SOURCE
+#endif
 #include "gcl_runner.h"
 #include "gcl_value_types.h"
 #include "gcl_parser.h"
@@ -32,6 +35,9 @@
 #include <signal.h>
 #include <setjmp.h>
 #include <unistd.h>
+#if defined(__linux__) || defined(__APPLE__)
+#include <pthread.h>
+#endif
 #endif
 
 /* -debug flag: enabled by `gcl -debug -run ...` (set by gcl_main.c).
@@ -104,6 +110,100 @@ static GclSpan g_current_stmt_span;
    Yalnizca hata URETILIRKEN ile RAPORLANANA kadar yasar; `error_capture`
    tuketir, bu yuzden baska bir hataya sizamaz. */
 static const char *g_err_hint;
+
+/* Calls are linked while executing. A failure snapshots the chain before
+   unwinding, so catch/finally and later reporting retain the original stack. */
+typedef struct RuntimeCallFrame {
+    const char *name;
+    GclSpan call, definition;
+    struct RuntimeCallFrame *previous;
+    const char *module;
+    GclDiagFrameKind kind;
+} RuntimeCallFrame;
+
+#define GCL_TRACE_LIMIT 64
+typedef struct {
+    char name[128];
+    GclSpan call, definition;
+    GclDiagFrameKind kind;
+} TraceEntry;
+
+typedef struct {
+    int refs, count, omitted, gap_after;
+    TraceEntry entries[];
+} TraceSnapshot;
+
+static RuntimeCallFrame *g_call_stack;
+static TraceSnapshot *g_error_trace;
+
+static void trace_release(TraceSnapshot *trace) {
+    if (trace && --trace->refs == 0) free(trace);
+}
+
+static TraceSnapshot *trace_capture(void) {
+    int total = 0;
+    for (RuntimeCallFrame *f = g_call_stack; f; f = f->previous) ++total;
+    if (!total) return NULL;
+    int count = total < GCL_TRACE_LIMIT ? total : GCL_TRACE_LIMIT;
+    TraceSnapshot *trace = malloc(sizeof(*trace) + (size_t)count * sizeof(TraceEntry));
+    if (!trace) return NULL;
+    trace->refs = 1;
+    trace->count = count;
+    trace->omitted = total - count;
+    /* Keep both the failing calls and the original entry point. */
+    trace->gap_after = trace->omitted ? 48 : count;
+    RuntimeCallFrame *f = g_call_stack;
+    for (int i = 0; i < count; ++i, f = f->previous) {
+        if (i == trace->gap_after)
+            for (int skip = 0; skip < trace->omitted; ++skip) f = f->previous;
+        if (f->module)
+            snprintf(trace->entries[i].name, sizeof(trace->entries[i].name),
+                     "%s.%s", f->module, f->name ? f->name : "<member>");
+        else
+            snprintf(trace->entries[i].name, sizeof(trace->entries[i].name),
+                     "%s", f->name ? f->name : "<unknown>");
+        trace->entries[i].kind = f->kind;
+        trace->entries[i].call = f->call;
+        trace->entries[i].definition = f->definition;
+    }
+    return trace;
+}
+
+typedef struct {
+    char message[GCL_ERR_MSG_MAX];
+    GclDiagCode code;
+    int line, col, len, valid, is_throw;
+    const char *hint;
+    TraceSnapshot *trace;
+} PendingError;
+
+static PendingError pending_error_save(void) {
+    PendingError saved;
+    memcpy(saved.message, g_err_msg, sizeof(saved.message));
+    saved.code = g_err_code;
+    saved.line = g_err_line; saved.col = g_err_col; saved.len = g_err_len;
+    saved.valid = g_err_valid; saved.is_throw = g_err_is_throw;
+    saved.hint = g_err_hint;
+    saved.trace = g_error_trace;
+    if (saved.trace) ++saved.trace->refs;
+    return saved;
+}
+
+static void pending_error_restore(const PendingError *saved) {
+    memcpy(g_err_msg, saved->message, sizeof(g_err_msg));
+    g_err_code = saved->code;
+    g_err_line = saved->line; g_err_col = saved->col; g_err_len = saved->len;
+    g_err_valid = saved->valid; g_err_is_throw = saved->is_throw;
+    g_err_hint = saved->hint;
+    trace_release(g_error_trace);
+    g_error_trace = saved->trace;
+    if (g_error_trace) ++g_error_trace->refs;
+}
+
+static void pending_error_dispose(PendingError *saved) {
+    trace_release(saved->trace);
+    saved->trace = NULL;
+}
 /* A native extension is outside the interpreter's ordinary error channel.
    Keep a small stack of signal guards so a native callback that re-enters GCL
    does not overwrite its caller's recovery point. Faults are fatal to the
@@ -196,7 +296,7 @@ static GclSpan span_of_stmt(const GclStmt *s) {
    TURN 50 removed the message-text code sniffing that used to live here
    (`code_from_message`). It existed for ONE reason: about half the call sites
    passed a code as a number while the other half wrote it INTO the sentence
-   ("division by zero (GCL3008)"), so the error object had to read the prose
+   ("division by zero"), so the error object had to read the prose
    back out to answer `e.code`. Now every call site passes its code and its
    span, the messages are plain sentences, and the code reaches the user
    through the renderer instead of through a parenthesised suffix - so the
@@ -210,28 +310,95 @@ static void runtime_report_pending(void) {
     gcl_runtime_errors++;
     GclDiag *diag = gcl_diag_add(rt_diags(), g_err_code, GCL_SEV_ERROR, span,
                                  "%s", g_err_msg);
-    /* The explanation the message cannot carry: the printed line stays the
-       pinned "Runtime error: <message>" form (golden tests match it as a
-       substring), while the IDE gets the "= help:" line from the renderer. */
-    if (diag && g_err_hint) gcl_diag_hint(diag, "%s", g_err_hint);
+    if (diag && g_error_trace) {
+        int i = 0;
+        for (; i < g_error_trace->count; ++i) {
+            TraceEntry *entry = &g_error_trace->entries[i];
+            GclSpan call = entry->call, definition = entry->definition;
+            const char *call_file = rt_diags()->file, *definition_file = rt_diags()->file;
+            int original;
+            if (g_rt_map && call.line > 0 &&
+                gcl_smap_lookup(g_rt_map, call.line, &call_file, NULL, NULL, &original))
+                call.line = original;
+            if (g_rt_map && definition.line > 0 &&
+                gcl_smap_lookup(g_rt_map, definition.line, &definition_file, NULL, NULL, &original))
+                definition.line = original;
+            if (!gcl_diag_add_frame(diag, entry->kind, entry->name, call.line > 0 ? call_file : NULL,
+                                    call, definition.line > 0 ? definition_file : NULL, definition))
+                break;
+        }
+        diag->frames_omitted = g_error_trace->omitted + g_error_trace->count - i;
+        diag->frame_gap_after = g_error_trace->gap_after < i ? g_error_trace->gap_after : i;
+    }
+    const char *hint = g_err_hint;
+    if (!hint) {
+        switch (g_err_code) {
+            case GCL_E_SEM_DIV_ZERO:
+                hint = "Check the divisor and the values passed by the callers below.";
+                break;
+            case GCL_E_SEM_OUT_OF_BOUNDS:
+                hint = "Check the index calculation against the array length. Valid indices start at 0.";
+                break;
+            case GCL_E_SEM_INDEX_TYPE:
+                hint = "Use a finite integer index within the supported range.";
+                break;
+            case GCL_E_SEM_BAD_ARGC:
+                hint = "Compare the highlighted call with the function definition in the call stack.";
+                break;
+            case GCL_E_SEM_ASSIGN_CONST:
+                hint = "Initialize the const at its declaration or use a mutable variable.";
+                break;
+            case GCL_E_SEM_CALL_DEPTH:
+                hint = "Check the repeated calls for a missing base case or unintended recursion.";
+                break;
+            case GCL_E_SEM_NATIVE_LOAD:
+                hint = "Check the module ABI, architecture and dependent libraries.";
+                break;
+            default: break;
+        }
+    }
+    if (diag && hint) gcl_diag_hint(diag, "%s", hint);
     g_err_hint = NULL;
-    /* The diag list above is what the IDE reads; the LINE BELOW is what the
-       user reads. Both belong here, at the single reporting point, because the
-       legacy contract (17 golden tests) is that a runtime failure outside a
-       `try` is written to stderr IMMEDIATELY and the program keeps going.
-       The wording is pinned by errors/runtime_diagnostics.gcsf and friends:
-       "Runtime error: <message>", with the GCL3xxx code travelling inside the
-       message text at the call sites that carry one. */
-    fputs("Runtime error: ", stderr);
-    fputs(g_err_msg, stderr);
-    if (g_err_line > 0) fprintf(stderr, " at %d:%d", g_err_line, g_err_col);
-    fputc('\n', stderr);
+    if (!diag) {
+        fprintf(stderr, "Runtime error: %s\n", g_err_msg);
+        return;
+    }
+    /* Render while the source map is alive, then retain physical coordinates
+       in the diagnostic list for API clients after the pipeline returns. */
+    const char *file = NULL, *source = NULL;
+    size_t source_len = 0;
+    int original_line = 0;
+    int mapped = g_rt_map && span.line > 0 &&
+        gcl_smap_lookup(g_rt_map, span.line, &file, &source, &source_len, &original_line);
+    char display[GCL_ERR_MSG_MAX + 64];
+    int line = mapped ? original_line : span.line;
+    if (line > 0)
+        snprintf(display, sizeof(display), "Runtime error: %s at %d:%d",
+                 g_err_msg, line, span.col > 0 ? span.col : 1);
+    else
+        snprintf(display, sizeof(display), "Runtime error: %s", g_err_msg);
+    GclDiag rendered = *diag;
+    rendered.message = display;
+    gcl_diag_print_mapped(stderr, &rendered, g_rt_map, g_rt_src, g_rt_src_len);
+    if (mapped) {
+        char *file_copy = file ? strdup(file) : NULL;
+        if (file_copy) {
+            free(diag->file);
+            diag->file = file_copy;
+        }
+        diag->span.line = original_line;
+    }
 }
 
 /* Hatayi kaydet. Raporlama karari modu belirler (bkz. yukaridaki aciklama).
    `span`: hatanin kaynak konumu (yoksa span_none()), `code`: GCL3xxx kodu. */
 static void error_capture(const char *msg, GclDiagCode code, GclSpan span,
                           int is_throw) {
+    /* Preserve the first failure while an expression is unwinding.
+       Cleanup explicitly clears g_unwinding before running new code. */
+    if (g_unwinding && g_try_depth > 0) return;
+    trace_release(g_error_trace);
+    g_error_trace = trace_capture();
     snprintf(g_err_msg, sizeof(g_err_msg), "%s", msg ? msg : "error");
     if (code == GCL_E_NONE) code = GCL_E_SEM_RUNTIME;
     g_err_code = code;
@@ -331,6 +498,9 @@ static double native_invoke(GclSpan span, const char *module,
                             int argc, const char **argv) {
     if (!fn || g_native_faulted) return 0.0;
     if (span.line <= 0) span = g_current_stmt_span;
+    RuntimeCallFrame frame = { member ? member : "<member>", span, span_none(),
+                               g_call_stack, module ? module : "<module>", GCL_FRAME_CALL };
+    g_call_stack = &frame;
 #if !defined(_WIN32) && !defined(__EMSCRIPTEN__)
     sig_atomic_t depth = g_native_guard_depth;
     if (depth >= GCL_NATIVE_GUARD_MAX) {
@@ -342,6 +512,7 @@ static double native_invoke(GclSpan span, const char *module,
                         module ? module : "<module>", member ? member : "<member>");
         g_try_depth = saved_try_depth;
         g_unwinding = 1;
+        g_call_stack = frame.previous;
         return 0.0;
     }
     GclNativeGuard *guard = &g_native_guards[depth];
@@ -353,8 +524,11 @@ static double native_invoke(GclSpan span, const char *module,
     if (fault == 0) {
         double result = fn(argc, argv);
         g_native_guard_depth = depth;
+        g_call_stack = frame.previous;
         return result;
     }
+    /* A native fault can jump over callback frames on the C stack. */
+    g_call_stack = &frame;
     g_native_guard_depth = depth;
     g_native_faulted = 1;
     const char *signal_name = "fatal signal";
@@ -381,8 +555,11 @@ static double native_invoke(GclSpan span, const char *module,
     g_try_depth = saved_try_depth;
     g_unwinding = 1;
 #else
-    return fn(argc, argv);
+    double result = fn(argc, argv);
+    g_call_stack = frame.previous;
+    return result;
 #endif
+    g_call_stack = frame.previous;
     return 0.0;
 }
 
@@ -394,6 +571,9 @@ static double native_invoke(GclSpan span, const char *module,
 #include <dlfcn.h>
 #include <dirent.h>   /* opendir/readdir — the case-insensitive module lookup */
 #include <unistd.h>
+#if defined(__linux__) || defined(__APPLE__)
+#include <pthread.h>
+#endif
 #endif
 
 /* ---------- Variable environment ---------- */
@@ -418,6 +598,7 @@ typedef struct Var {
     struct GclStructValue **arr_members;
     struct GclStructValue *members; /* if this is a struct variable */
     struct Var *next;
+    struct Var *hash_next;
 } Var;
 
 typedef struct TypedefDef {
@@ -443,6 +624,7 @@ typedef struct FuncDef {
     GclParam *params;
     int param_count;
     GclStmt *body;
+    GclSpan definition;
     /* Donus tipi. Bir degerin turu fonksiyon sinirindan gecerken kaybolmasin
        diye tasinir: `char pick()`in sonucu karakter, `gcChar greet()`in sonucu
        metin olarak yazdirilir. Parametre tipi artik `params[i].type` alanidir. */
@@ -475,6 +657,7 @@ typedef struct {
 } VarCacheEntry;
 
 #define VAR_CACHE_SIZE 64
+#define VAR_BUCKET_COUNT 1024
 
 struct GclEnv {
     Var *vars;
@@ -482,6 +665,7 @@ struct GclEnv {
     int has_wide;
     int has_quad;
     VarCacheEntry var_cache[VAR_CACHE_SIZE];
+    Var *var_buckets[VAR_BUCKET_COUNT];
     TypedefDef *typedefs;
     StructDef *structs;
     FuncDef *funcs;
@@ -508,7 +692,23 @@ static void env_vars_changed(GclEnv *env) {
     }
 }
 
+/* Buckets preserve insertion order, including shadowed names. The list
+   remains the owner and defines scope order. */
+static size_t env_name_bucket(const char *name) {
+    uint32_t hash = 2166136261u;
+    for (const unsigned char *p = (const unsigned char *)name; *p; ++p)
+        hash = (hash ^ *p) * 16777619u;
+    return hash & (VAR_BUCKET_COUNT - 1);
+}
+static void env_unindex_var(GclEnv *env, Var *v) {
+    Var **slot = &env->var_buckets[env_name_bucket(v->name)];
+    while (*slot && *slot != v) slot = &(*slot)->hash_next;
+    if (*slot) *slot = v->hash_next;
+}
 static void env_link_var(GclEnv *env, Var *v) {
+    size_t bucket = env_name_bucket(v->name);
+    v->hash_next = env->var_buckets[bucket];
+    env->var_buckets[bucket] = v;
     v->next = env->vars;
     env->vars = v;
     env_vars_changed(env);
@@ -522,7 +722,7 @@ static Var *env_find(GclEnv *env, const char *name) {
     if (entry->var && entry->generation == env->vars_generation &&
         entry->key == key && strcmp(entry->var->name, name) == 0)
         return entry->var;
-    for (Var *v = env->vars; v; v = v->next) {
+    for (Var *v = env->var_buckets[env_name_bucket(name)]; v; v = v->hash_next) {
         if (strcmp(v->name, name) == 0) {
             entry->key = key;
             entry->var = v;
@@ -541,6 +741,7 @@ static void env_remove_var(GclEnv *env, const char *name) {
         Var *v = *pp;
         if (strcmp(v->name, name) == 0) {
             *pp = v->next;
+            env_unindex_var(env, v);
             env_vars_changed(env);
             if (v->name) free(v->name);
             if (v->str) free(v->str);
@@ -573,6 +774,7 @@ static void env_scope_exit(GclEnv *env, Var *mark) {
         Var *v = *pp;
         if (v->is_global) { pp = &v->next; continue; }
         *pp = v->next;
+        env_unindex_var(env, v);
         env_vars_changed(env);
         if (v->name) free(v->name);
         if (v->str) free(v->str);
@@ -596,7 +798,11 @@ static void env_set_num(GclEnv *env, const char *name, double val) {
     if (!v) {
         v = (Var *)calloc(1, sizeof(Var));
         if (!v) return;
-        v->name = strdup(name);
+        if (!(v->name = strdup(name))) {
+            free(v);
+            runtime_errorf(g_current_stmt_span, "out of memory storing variable '%s'", name);
+            return;
+        }
         env_link_var(env, v);
     }
     /* real overflow/clamp semantics for types like int8/uint8/.../float32 */
@@ -611,12 +817,26 @@ static void env_set_str(GclEnv *env, const char *name, const char *val) {
     Var *v = env_find(env, name);
     if (!v) {
         v = (Var *)calloc(1, sizeof(Var));
-        if (!v) return;
-        v->name = strdup(name);
+        if (!v || !(v->name = strdup(name))) {
+            free(v);
+            runtime_errorf(g_current_stmt_span, "out of memory storing string '%s'", name);
+            return;
+        }
         env_link_var(env, v);
     }
-    if (v->str) free(v->str);
-    v->str = strdup(val ? val : "");
+    /* val may point into v->str. Preserve fixed-size array capacity too. */
+    const char *text = val ? val : "";
+    size_t length = strlen(text), capacity = length;
+    if (v->array_size > 0 && (size_t)v->array_size > capacity)
+        capacity = (size_t)v->array_size;
+    char *copy = (char *)calloc(capacity + 1, 1);
+    if (!copy) {
+        runtime_errorf(g_current_stmt_span, "out of memory storing string '%s'", name);
+        return;
+    }
+    memcpy(copy, text, length);
+    free(v->str);
+    v->str = copy;
     v->is_string = 1;
     v->num = 0;
 }
@@ -658,7 +878,11 @@ static void env_set_struct(GclEnv *env, const char *name, StructDef *def) {
     if (!v) {
         v = (Var *)calloc(1, sizeof(Var));
         if (!v) return;
-        v->name = strdup(name);
+        if (!(v->name = strdup(name))) {
+            free(v);
+            runtime_errorf(g_current_stmt_span, "out of memory storing variable '%s'", name);
+            return;
+        }
         env_link_var(env, v);
     }
     v->is_string = 0;
@@ -714,7 +938,11 @@ static void env_set_native_struct(GclEnv *env, const char *name, const GclNative
     if (!v) {
         v = (Var *)calloc(1, sizeof(Var));
         if (!v) return;
-        v->name = strdup(name);
+        if (!(v->name = strdup(name))) {
+            free(v);
+            runtime_errorf(g_current_stmt_span, "out of memory storing variable '%s'", name);
+            return;
+        }
         env_link_var(env, v);
     }
     v->is_string = 0;
@@ -1187,34 +1415,75 @@ static GclHostApi     g_host_api;
    yığını üzerinde koşar (call_user_func → exec_block → eval_expr →
    call_user_func); sınır olmadan derin özyineleme STATUS_STACK_OVERFLOW ile
    ÇÖKÜYORDU (exit 0xC00000FD, mesajsız). Sınırda kontrollü hata verilir. */
-#ifdef _WIN32
-/* gcl.exe 64 MB yiginla baglanir (makefile.py: -Wl,--stack,67108864);
-   kare basina ~2 KB ile 8192 cagri ~16 MB yapar ve rahat sigar. */
+/* Recursive GCL calls also consume the interpreter's C stack. The
+   environment setting may lower the limit, but cannot remove the guard. */
+#if defined(__EMSCRIPTEN__)
+#define GCL_MAX_CALL_DEPTH_DEFAULT 128
+#elif defined(_WIN32)
 #define GCL_MAX_CALL_DEPTH_DEFAULT 8192
 #else
-/* POSIX'te ana is parcacigi yigini ulimit'ten gelir (tipik 8 MB). Kare
-   basina ~2 KB ile 2048 guvenli mesafededir; daha derini icin derleme
-   bayragi/ulimit buyutulup GCL_MAX_CALL_DEPTH yukseltilmelidir. */
 #define GCL_MAX_CALL_DEPTH_DEFAULT 2048
 #endif
 static int g_call_depth = 0;
-static int g_max_call_depth = 0;   /* 0 = henuz okunmadi */
+static int g_max_call_depth = 0;
+/* The GCL call limit alone cannot protect a smaller native thread stack.
+   Keep a reserve for error reporting and unwinding on downward-growing
+   native stacks. Browser builds retain their conservative depth limit. */
+static uintptr_t g_stack_low = 0, g_stack_high = 0;
+static void init_stack_bounds(void) {
+    g_stack_low = g_stack_high = 0;
+#if defined(__linux__) && !defined(__EMSCRIPTEN__)
+    pthread_attr_t attr;
+    if (pthread_getattr_np(pthread_self(), &attr) == 0) {
+        void *base = NULL;
+        size_t size = 0;
+        if (pthread_attr_getstack(&attr, &base, &size) == 0 && size) {
+            g_stack_low = (uintptr_t)base;
+            g_stack_high = g_stack_low + size;
+        }
+        pthread_attr_destroy(&attr);
+    }
+#elif defined(__APPLE__) && !defined(__EMSCRIPTEN__)
+    uintptr_t high = (uintptr_t)pthread_get_stackaddr_np(pthread_self());
+    size_t size = pthread_get_stacksize_np(pthread_self());
+    if (high >= size) { g_stack_low = high - size; g_stack_high = high; }
+#elif defined(_WIN32)
+    volatile char marker;
+    MEMORY_BASIC_INFORMATION info;
+    if (VirtualQuery((const void *)&marker, &info, sizeof(info)) == sizeof(info)) {
+        g_stack_low = (uintptr_t)info.AllocationBase;
+        g_stack_high = (uintptr_t)info.BaseAddress + info.RegionSize;
+    }
+#endif
+}
+#if defined(__GNUC__) || defined(__clang__)
+__attribute__((noinline, no_sanitize_address))
+#endif
+static int stack_has_room(void) {
+#if defined(__GNUC__) || defined(__clang__)
+    uintptr_t current = (uintptr_t)__builtin_frame_address(0);
+#else
+    volatile char marker;
+    uintptr_t current = (uintptr_t)&marker;
+#endif
+    if (!g_stack_low || current < g_stack_low || current > g_stack_high)
+        return g_call_depth < 128;
+    return current - g_stack_low > 256u * 1024u;
+}
 
-/* B2 — cagri derinligi siniri. ONEMLI: bu sinir NATIVE C yiginina baglidir,
-   bu yuzden gcl.exe buyuk yiginla baglanir (makefile.py:
-   -Wl,--stack,67108864 → 64 MB). Kare basina ~2 KB ile bu ~32.000 cagri
-   demektir; varsayilan 8192 guvenli mesafede kalir. Daha derin (ya da daha
-   sig) bir sinir isteyen `GCL_MAX_CALL_DEPTH` ortam degiskenini kullanabilir. */
+
 static int max_call_depth(void) {
     if (g_max_call_depth > 0) return g_max_call_depth;
-    int v = GCL_MAX_CALL_DEPTH_DEFAULT;
-    const char *env = getenv("GCL_MAX_CALL_DEPTH");
-    if (env && env[0]) {
-        int n = atoi(env);
-        if (n > 0) v = n;
+    int limit = GCL_MAX_CALL_DEPTH_DEFAULT;
+    const char *setting = getenv("GCL_MAX_CALL_DEPTH");
+    if (setting && setting[0]) {
+        char *end = NULL;
+        long value = strtol(setting, &end, 10);
+        if (end != setting && *end == '\0' && value > 0 && value < limit)
+            limit = (int)value;
     }
-    g_max_call_depth = v;
-    return v;
+    g_max_call_depth = limit;
+    return limit;
 }
 
 /* B34 - loop iteration limit. A runaway `while (1)` used to abort with a bare
@@ -1461,40 +1730,83 @@ static double call_user_func(Runner *r, FuncDef *fd, GclExpr **args,
                              int arg_count, GclSpan call_span);
 
 /* Resolve an AST_EXPR_MEMBER chain: p.addr.city -> the final GclStructValue */
-static GclStructValue *resolve_member_chain(GclExpr *e, Runner *r) {
+static int eval_array_index(GclExpr *expr, Runner *r, int *index);
+
+/* Some callers probe for a struct value while dispatching arguments. Only
+   actual source-level reads and writes request diagnostics. */
+static GclStructValue *resolve_member_chain_impl(GclExpr *e, Runner *r, int report) {
     if (!e) return NULL;
     if (e->kind == AST_EXPR_VAR) {
         Var *v = env_find(r->env, e->name);
+        if (report && !v)
+            runtime_errorcf(GCL_E_SEM_UNKNOWN_VAR, span_of_expr(e),
+                            "undefined variable '%s'", e->name);
+        else if (report && !v->members)
+            runtime_errorcf(GCL_E_SEM_NOT_STRUCT, span_of_expr(e),
+                            "'%s' of type '%s' has no struct members", e->name,
+                            v->decl_type ? v->decl_type : "unknown");
         return v ? v->members : NULL;
     }
-    /* if this is an array access that selects a struct element, return that element's members */
-    if (e->kind == AST_EXPR_ARRAY) {
-        /* left should resolve to a var or member chain, right is index */
-        if (e->left && e->left->kind == AST_EXPR_VAR) {
-            Var *v = env_find(r->env, e->left->name);
-            if (v && v->arr_members && e->right) {
-                double idx = eval_expr(e->right, r);
-                int i = (int)idx;
-                if (i >= 0 && i < v->arr_count) return v->arr_members[i];
-            }
+    if (e->kind == AST_EXPR_ARRAY && e->left && e->left->kind == AST_EXPR_VAR) {
+        Var *v = env_find(r->env, e->left->name);
+        if (!v) {
+            if (report) runtime_errorcf(GCL_E_SEM_UNKNOWN_VAR, span_of_expr(e->left),
+                                        "undefined variable '%s'", e->left->name);
+            return NULL;
         }
+        if (!v->arr_members) {
+            if (report) runtime_errorcf(GCL_E_SEM_NOT_STRUCT, span_of_expr(e),
+                                        "'%s' is not an array of structs", e->left->name);
+            return NULL;
+        }
+        int index;
+        if (!eval_array_index(e->right, r, &index)) return NULL;
+        if (index < 0 || index >= v->arr_count) {
+            if (report) runtime_errorcf(GCL_E_SEM_OUT_OF_BOUNDS, span_of_expr(e),
+                                        "array index %d out of bounds for '%s' (size %d)",
+                                        index, e->left->name, v->arr_count);
+            return NULL;
+        }
+        return v->arr_members[index];
     }
     if (e->kind == AST_EXPR_MEMBER) {
-        GclStructValue *parent = resolve_member_chain(e->left, r);
+        GclStructValue *parent = resolve_member_chain_impl(e->left, r, report);
         if (!parent) return NULL;
-        /* Nested chain: if e->left is a MEMBER, parent is the last member,
-           so we must search its members list. If e->left is a VAR, parent is
-           already the root struct's member list. */
-        GclStructValue *search_from = parent;
+        GclStructValue *members = parent;
         if (e->left && e->left->kind == AST_EXPR_MEMBER) {
-            search_from = parent->members;
-            if (!search_from) return NULL;
+            members = parent->members;
+            if (!members) {
+                if (report) runtime_errorcf(GCL_E_SEM_NOT_STRUCT, span_of_expr(e),
+                                            "member '%s' has no struct members", parent->name);
+                return NULL;
+            }
         }
-        for (GclStructValue *m = search_from; m; m = m->next) {
+        for (GclStructValue *m = members; m; m = m->next)
             if (m->name && strcmp(m->name, e->member_name) == 0) return m;
+        if (report) {
+            char available[256] = "";
+            size_t used = 0;
+            for (GclStructValue *m = members; m && used + 4 < sizeof(available); m = m->next) {
+                if (!m->name) continue;
+                int n = snprintf(available + used, sizeof(available) - used, "%s%s",
+                                 used ? ", " : "", m->name);
+                if (n < 0 || (size_t)n >= sizeof(available) - used) break;
+                used += (size_t)n;
+            }
+            runtime_errorcf(GCL_E_SEM_UNKNOWN_MEMBER, span_of_expr(e),
+                            "unknown struct member '%s' (available: %s)",
+                            e->member_name, used ? available : "none");
         }
     }
     return NULL;
+}
+
+static GclStructValue *resolve_member_chain(GclExpr *e, Runner *r) {
+    return resolve_member_chain_impl(e, r, 0);
+}
+
+static GclStructValue *resolve_member_checked(GclExpr *e, Runner *r) {
+    return resolve_member_chain_impl(e, r, 1);
 }
 
 /* B5 - the TEXT an initializer expression denotes, or NULL when it has none.
@@ -1730,8 +2042,10 @@ static int find_module_in_dir(const char *dir, const char *name,
     char want[1024];
     if (!dir || !dir[0] || !name || !name[0] || !ext || !ext[0]) return 0;
 
-    snprintf(want, sizeof(want), "%s.%s", name, ext);
-    snprintf(out, outsz, "%s/%s", dir, want);
+    int wn = snprintf(want, sizeof(want), "%s.%s", name, ext);
+    if (wn < 0 || (size_t)wn >= sizeof(want)) return 0;
+    int on = snprintf(out, outsz, "%s/%s", dir, want);
+    if (on < 0 || (size_t)on >= outsz) return 0;
     if (access(out, 0) == 0) return 1;
 #ifdef _WIN32
     return 0;
@@ -1743,8 +2057,8 @@ static int find_module_in_dir(const char *dir, const char *name,
         if (!d) return 0;
         while (!found && (ent = readdir(d)) != NULL) {
             if (module_name_equals(ent->d_name, want)) {
-                snprintf(out, outsz, "%s/%s", dir, ent->d_name);
-                found = 1;
+                int n = snprintf(out, outsz, "%s/%s", dir, ent->d_name);
+                found = n >= 0 && (size_t)n < outsz;
             }
         }
         closedir(d);
@@ -1803,6 +2117,8 @@ static double do_scanf(Runner *r, GclExpr **args, int arg_count) {
 }
 
 static NativeModule *native_load(GclEnv *env, const char *name);
+/* Report loader failures once, at the source location of the caller. */
+static char g_native_load_error[768];
 
 /* Call a module function: Modul.member(args) */
 static double call_native_member(GclSpan call_span, const char *module_name,
@@ -1836,6 +2152,9 @@ static double call_native_member(GclSpan call_span, const char *module_name,
                             module_name, member ? member : "?",
                             module_name,
                             (bv->decl_type && bv->decl_type[0]) ? bv->decl_type : "unknown");
+        } else if (g_native_load_error[0]) {
+            runtime_errorcf(GCL_E_SEM_NATIVE_LOAD, call_span,
+                            "could not load module '%s': %s", module_name, g_native_load_error);
         } else {
             runtime_errorcf(GCL_E_SEM_UNKNOWN_MODULE, call_span,
                             "unknown module '%s'", module_name);
@@ -2311,6 +2630,7 @@ static NativeModule *browser_native_load(GclEnv *env, const char *name) {
 
 /* Load a module: #native <Name> — in the order exe/Library, base_dir/Library, cwd/Library, PATH */
 static NativeModule *native_load(GclEnv *env, const char *name) {
+    g_native_load_error[0] = '\0';
     /* Module names are identifiers, never filesystem paths. */
     if (!name || !name[0]) return NULL;
     for (size_t i = 0; name[i]; i++) {
@@ -2375,14 +2695,16 @@ static NativeModule *native_load(GclEnv *env, const char *name) {
     /* 1) exe_dir/Library/name.(dll|so) */
     if (exe_dir[0]) {
         char lib_dir[4096];
-        snprintf(lib_dir, sizeof(lib_dir), "%s/Library", exe_dir);
-        found = find_module_in_dir(lib_dir, name, dll_ext, path, sizeof(path));
+        int n = snprintf(lib_dir, sizeof(lib_dir), "%s/Library", exe_dir);
+        if (n >= 0 && (size_t)n < sizeof(lib_dir))
+            found = find_module_in_dir(lib_dir, name, dll_ext, path, sizeof(path));
     }
     /* 2) base_dir/Library/name.(dll|so) */
     if (!found && env->base_dir[0]) {
         char lib_dir[4096];
-        snprintf(lib_dir, sizeof(lib_dir), "%s/Library", env->base_dir);
-        found = find_module_in_dir(lib_dir, name, dll_ext, path, sizeof(path));
+        int n = snprintf(lib_dir, sizeof(lib_dir), "%s/Library", env->base_dir);
+        if (n >= 0 && (size_t)n < sizeof(lib_dir))
+            found = find_module_in_dir(lib_dir, name, dll_ext, path, sizeof(path));
     }
     /* 3) cwd/Library/name.(dll|so) */
     if (!found) {
@@ -2398,7 +2720,12 @@ static NativeModule *native_load(GclEnv *env, const char *name) {
 
 #ifdef _WIN32
     m->handle = LoadLibraryA(path);
-    if (!m->handle) { free(m->name); free(m); return NULL; }
+    if (!m->handle) {
+        DWORD error = GetLastError();
+        snprintf(g_native_load_error, sizeof(g_native_load_error),
+                 "LoadLibrary failed (Windows error %lu)", (unsigned long)error);
+        free(m->name); free(m); return NULL;
+    }
 #else
     /* RTLD_GLOBAL is what lets the modules see each other. `Raylib` owns the
        single raylib state and the others ask it for the shader it bound, the
@@ -2410,8 +2737,8 @@ static NativeModule *native_load(GclEnv *env, const char *name) {
     m->handle = dlopen(path, RTLD_LAZY | RTLD_GLOBAL);
     if (!m->handle) {
         const char *reason = dlerror();
-        fprintf(stderr, "GCL: could not load native module '%s' from '%s': %s\n",
-                name, path, reason ? reason : "unknown loader error");
+        snprintf(g_native_load_error, sizeof(g_native_load_error),
+                 "%s", reason ? reason : "unknown loader error");
         free(m->name); free(m); return NULL;
     }
 #endif
@@ -2430,7 +2757,16 @@ static NativeModule *native_load(GclEnv *env, const char *name) {
 #else
     GclModuleGetFunctions gf = (GclModuleGetFunctions)dlsym(m->handle, export_name);
 #endif
-    if (!gf) { free(m->name); free(m); return NULL; }
+    if (!gf) {
+        snprintf(g_native_load_error, sizeof(g_native_load_error),
+                 "required export '%s' is missing", export_name);
+#ifdef _WIN32
+        FreeLibrary(m->handle);
+#else
+        dlclose(m->handle);
+#endif
+        free(m->name); free(m); return NULL;
+    }
     m->entries = gf(&m->entry_count);
 
     /* Host API'yi modüle ver (varsa). İhraç etmeyen modüller eskisi gibi
@@ -2714,7 +3050,11 @@ static void env_set_members_copy(GclEnv *env, const char *name, Var *src) {
     if (!v) {
         v = (Var *)calloc(1, sizeof(Var));
         if (!v) return;
-        v->name = strdup(name);
+        if (!(v->name = strdup(name))) {
+            free(v);
+            runtime_errorf(g_current_stmt_span, "out of memory storing variable '%s'", name);
+            return;
+        }
         env_link_var(env, v);
     }
     v->is_string = 0;
@@ -2736,7 +3076,11 @@ static void env_set_array_copy(GclEnv *env, const char *name, Var *src) {
     if (!v) {
         v = (Var *)calloc(1, sizeof(Var));
         if (!v) return;
-        v->name = strdup(name);
+        if (!(v->name = strdup(name))) {
+            free(v);
+            runtime_errorf(g_current_stmt_span, "out of memory storing variable '%s'", name);
+            return;
+        }
         env_link_var(env, v);
     }
     v->is_string = 0;
@@ -2799,11 +3143,20 @@ typedef struct {
 static double call_user_func(Runner *r, FuncDef *fd, GclExpr **args,
                              int arg_count, GclSpan call_span) {
     /* B2: derinlik sınırı — aşılırsa çökme yerine kontrollü hata. */
-    if (g_call_depth >= max_call_depth()) {
-        runtime_errorcf(GCL_E_SEM_CALL_DEPTH, call_span,
-                        "call depth limit exceeded (%d) in '%s' "
-                        "(set the GCL_MAX_CALL_DEPTH environment variable to raise it)",
-                        max_call_depth(), (fd && fd->name) ? fd->name : "?");
+    if (g_call_depth >= max_call_depth() || !stack_has_room()) {
+        RuntimeCallFrame attempted = { fd ? fd->name : "?", call_span,
+                                       fd ? fd->definition : span_none(), g_call_stack, NULL,
+                                       call_span.line > 0 ? GCL_FRAME_CALL : GCL_FRAME_CALLBACK };
+        g_call_stack = &attempted;
+        if (g_call_depth >= max_call_depth())
+            runtime_errorcf(GCL_E_SEM_CALL_DEPTH, call_span,
+                            "call depth limit exceeded (%d) in '%s'",
+                            max_call_depth(), (fd && fd->name) ? fd->name : "?");
+        else
+            runtime_errorcf(GCL_E_SEM_CALL_DEPTH, call_span,
+                            "native stack space exhausted in '%s' (GCL call depth %d)",
+                            (fd && fd->name) ? fd->name : "?", g_call_depth);
+        g_call_stack = attempted.previous;
         return 0.0;
     }
     /* B26 — argüman sayısı denetimi. Eskiden yalnızca
@@ -2813,9 +3166,13 @@ static double call_user_func(Runner *r, FuncDef *fd, GclExpr **args,
        düşüyordu (GCL_E_SEM_BAD_ARGC hiç üretilmiyordu).
        main() bu yoldan DEĞİL (exec_block ile, argv doğrudan) çağrılır. */
     if (fd && arg_count != fd->param_count) {
+        RuntimeCallFrame attempted = { fd->name, call_span, fd->definition, g_call_stack, NULL,
+                                       call_span.line > 0 ? GCL_FRAME_CALL : GCL_FRAME_CALLBACK };
+        g_call_stack = &attempted;
         runtime_errorcf(GCL_E_SEM_BAD_ARGC, call_span,
                         "'%s' expects %d argument(s), got %d",
                         fd->name ? fd->name : "?", fd->param_count, arg_count);
+        g_call_stack = attempted.previous;
         return 0.0;
     }
     g_call_depth++;
@@ -2963,8 +3320,12 @@ static double call_user_func(Runner *r, FuncDef *fd, GclExpr **args,
     sub.return_str = NULL;
     sub.return_exact_kind = 0;
     sub.return_type = fd->return_type;
+    RuntimeCallFrame frame = { fd->name, call_span, fd->definition, g_call_stack, NULL,
+                               call_span.line > 0 ? GCL_FRAME_CALL : GCL_FRAME_CALLBACK };
+    g_call_stack = &frame;
     if (fd->body && fd->body->kind == STMT_BLOCK) exec_block(fd->body, &sub);
     else if (fd->body) exec_stmt(fd->body, &sub);
+    g_call_stack = frame.previous;
     double ret = sub.return_value;
     r->return_exact_kind = sub.return_exact_kind;
     if (sub.return_exact_kind) memcpy(r->return_exact, sub.return_exact, sizeof(r->return_exact));
@@ -3005,40 +3366,9 @@ static double call_user_func(Runner *r, FuncDef *fd, GclExpr **args,
     }
     free(saved);
     free(saved_slot);
-    /* Fonksiyon içinde oluşturulan LOCAL (global olmayan) değişkenleri temizle.
-       Global değişkenler (call_user_func öncesinde de varsa) korunur. */
-    {
-        Var **pp = &r->env->vars;
-        while (*pp) {
-            Var *v = *pp;
-            int in_orig = 0;
-            for (Var *o = orig_head; o; o = o->next) {
-                if (o == v) { in_orig = 1; break; }
-            }
-            if (!in_orig && !v->is_global) {
-                *pp = v->next;
-                env_vars_changed(r->env);
-                if (v->name) free(v->name);
-                if (v->str) free(v->str);
-                if (v->decl_type) free(v->decl_type);
-                if (v->members) free_struct_members(v->members);
-                /* B6: parametreye kopyalanan dizi elemanları da serbest
-                   bırakılmalı — aksi hâlde her çağrıda sızıntı olur. */
-                if (v->arr_vals) free(v->arr_vals);
-                if (v->arr_strs) {
-                    for (int i = 0; i < v->arr_count; i++) if (v->arr_strs[i]) free(v->arr_strs[i]);
-                    free(v->arr_strs);
-                }
-                if (v->arr_members) {
-                    for (int i = 0; i < v->arr_count; i++) if (v->arr_members[i]) free_struct_members(v->arr_members[i]);
-                    free(v->arr_members);
-                }
-                free(v);
-            } else {
-                pp = &v->next;
-            }
-        }
-    }
+    /* New locals are prepended; globals survive scope exit. Avoid scanning
+       the entire old environment for every new variable on every return. */
+    env_scope_exit(r->env, orig_head);
     g_call_depth--;
     return ret;
 }
@@ -3054,6 +3384,21 @@ static const char *expr_string_value(GclExpr *e, Runner *r) {
         if (v && v->is_string && v->str) return v->str;
     }
     return NULL;
+}
+
+/* Validate before converting: casting NaN, infinity or an out-of-range
+   floating value to int has undefined behavior in C. Evaluate once. */
+static int eval_array_index(GclExpr *expr, Runner *r, int *index) {
+    double value = eval_expr(expr, r);
+    if (!isfinite(value) || value < (double)INT_MIN || value > (double)INT_MAX ||
+        trunc(value) != value) {
+        runtime_errorcf(GCL_E_SEM_INDEX_TYPE, span_of_expr(expr),
+                        "array index must be a finite integer in [%d, %d], got %.17g",
+                        INT_MIN, INT_MAX, value);
+        return 0;
+    }
+    *index = (int)value;
+    return 1;
 }
 
 static double eval_expr(GclExpr *e, Runner *r) {
@@ -3164,7 +3509,7 @@ static double eval_expr(GclExpr *e, Runner *r) {
                 case OP_DIV:
                     if (rr == 0.0) {
                         runtime_errorcf(GCL_E_SEM_DIV_ZERO, span_of_expr(e),
-                                        "division by zero (GCL3008)");
+                                        "division by zero");
                         if (l == 0.0) return NAN;              /* 0/0 */
                         return (l > 0.0) ? HUGE_VAL : -HUGE_VAL;
                     }
@@ -3172,7 +3517,7 @@ static double eval_expr(GclExpr *e, Runner *r) {
                 case OP_MOD:
                     if (rr == 0.0) {
                         runtime_errorcf(GCL_E_SEM_DIV_ZERO, span_of_expr(e),
-                                        "modulo by zero (GCL3008)");
+                                        "modulo by zero");
                         return NAN;
                     }
                     return fmod(l, rr);
@@ -3209,6 +3554,24 @@ static double eval_expr(GclExpr *e, Runner *r) {
             return v;
         }
         case AST_EXPR_ASSIGN: {
+            /* Mutability belongs to the root object, including its fields
+               and elements. Check before any assignment fast path. */
+            GclExpr *root = e->left;
+            while (root && (root->kind == AST_EXPR_MEMBER || root->kind == AST_EXPR_ARRAY))
+                root = root->left;
+            if (root && root->kind == AST_EXPR_VAR) {
+                Var *target = env_find(r->env, root->name);
+                if (target && target->is_const) {
+                    runtime_errorcf(GCL_E_SEM_ASSIGN_CONST, span_of_expr(e->left),
+                                    "cannot assign to const '%s'", root->name);
+                    return 0.0;
+                }
+                if (!target && root->line > 0) {
+                    runtime_errorcf(GCL_E_SEM_UNKNOWN_VAR, span_of_expr(root),
+                                    "undefined assignment target '%s'", root->name);
+                    return 0.0;
+                }
+            }
 #if defined(__SIZEOF_FLOAT128__)
             if (e->left && e->left->kind == AST_EXPR_VAR) {
                 Var *dst = env_find(r->env, e->left->name);
@@ -3264,6 +3627,7 @@ static double eval_expr(GclExpr *e, Runner *r) {
 #endif
             r->return_exact_kind = 0;
             double v = eval_expr(e->right, r);
+            if (g_unwinding || g_native_faulted) return 0.0;
 #if defined(__SIZEOF_FLOAT128__) || defined(__SIZEOF_INT128__)
             if (e->right->kind == AST_EXPR_CALL && r->return_exact_kind && e->left &&
                 e->left->kind == AST_EXPR_ARRAY && e->left->left && e->left->left->kind == AST_EXPR_VAR) {
@@ -3345,7 +3709,7 @@ static double eval_expr(GclExpr *e, Runner *r) {
                 }
             } else if (e->left && e->left->kind == AST_EXPR_MEMBER) {
                 /* nested destekli member atama: p.addr.city = "Ankara" */
-                GclStructValue *mv = resolve_member_chain(e->left, r);
+                GclStructValue *mv = resolve_member_checked(e->left, r);
                 if (mv) {
                     /* Nested struct atama: camera.position = (Vector3){...} → compound literal */
                     if (e->right->kind == AST_EXPR_INIT_LIST && mv->members) {
@@ -3378,11 +3742,19 @@ static double eval_expr(GclExpr *e, Runner *r) {
                 GclExpr *idx_expr = arr_expr->right;
                 if (arr_base && arr_base->kind == AST_EXPR_VAR && idx_expr) {
                     Var *arr = env_find(r->env, arr_base->name);
-                    int idx = (int)eval_expr(idx_expr, r);
+                    int idx;
+                    if (!eval_array_index(idx_expr, r, &idx)) return 0.0;
+                    if (arr && !arr->arr_vals && !arr->arr_strs && !arr->arr_members &&
+                        !arr->is_string && arr->array_size == 0) {
+                        runtime_errorcf(GCL_E_SEM_NOT_INDEXABLE, span_of_expr(arr_expr),
+                                        "'%s' of type '%s' cannot be indexed",
+                                        arr_base->name, arr->decl_type ? arr->decl_type : "unknown");
+                        return 0.0;
+                    }
                     if (arr && idx < 0) {
                         /* B12 — negatif index eskiden tamamen sessizdi. */
                         runtime_errorcf(GCL_E_SEM_OUT_OF_BOUNDS, span_of_expr(arr_expr),
-                                        "negative array index %d for '%s' [GCL3010]",
+                                        "negative array index %d for '%s'",
                                         idx, arr_base->name);
                     } else if (arr && idx >= 0) {
                         int bounds = arr->arr_count > 0 ? arr->arr_count : arr->array_size;
@@ -3391,18 +3763,22 @@ static double eval_expr(GclExpr *e, Runner *r) {
                            (ne hata ne uyari vardi). Artik tanilama uretilir. */
                         if (bounds > 0 && idx >= bounds) {
                             runtime_errorcf(GCL_E_SEM_OUT_OF_BOUNDS, span_of_expr(arr_expr),
-                                            "array index %d out of bounds for '%s' (size %d) [GCL3010]",
+                                            "array index %d out of bounds for '%s' (size %d)",
                                             idx, arr_base->name, bounds);
                         } else if (arr->arr_vals && idx < arr->arr_count) {
                             /* String değer verilirse arr_strs'e, sayı verilirse arr_vals'e yaz */
                             if (e->right->kind == AST_EXPR_STRING) {
                                 if (!arr->arr_strs) {
                                     arr->arr_strs = (char **)calloc((size_t)arr->arr_count + 1, sizeof(char *));
+                                    if (!arr->arr_strs) {
+                                        runtime_errorf(span_of_expr(arr_expr), "out of memory allocating array storage");
+                                        return 0.0;
+                                    }
                                 }
                                 if (arr->arr_strs[idx]) free(arr->arr_strs[idx]);
                                 arr->arr_strs[idx] = strdup(e->right->str ? e->right->str : "");
                             } else {
-                                double nv = eval_expr(e->right, r);
+                                double nv = v;
                                 /* elemanı da bildirilen tipin sınırına kırp */
                                 arr->arr_vals[idx] = truncate_to_declared_type(nv, arr->decl_type);
                             }
@@ -3418,7 +3794,7 @@ static double eval_expr(GclExpr *e, Runner *r) {
                             if (e->right->kind == AST_EXPR_STRING && e->right->str && e->right->str[0]) {
                                 arr->str[idx] = e->right->str[0];
                             } else {
-                                arr->str[idx] = (char)(int)eval_expr(e->right, r);
+                                arr->str[idx] = (char)truncate_to_declared_type(v, "char");
                             }
                         }
                     }
@@ -3555,7 +3931,7 @@ static double eval_expr(GclExpr *e, Runner *r) {
                                           e->member_name, NULL, 0, r);
             }
             /* Struct member oku (nested destekli) */
-            GclStructValue *mv = resolve_member_chain(e, r);
+            GclStructValue *mv = resolve_member_checked(e, r);
             if (mv) {
                 if (mv->is_string && mv->str) return atof(mv->str);
                 return mv->num;
@@ -3563,21 +3939,37 @@ static double eval_expr(GclExpr *e, Runner *r) {
             return 0.0;
         }
         case AST_EXPR_ARRAY: {
-            int idx = (int)eval_expr(e->right, r);
+            int idx;
+            if (!eval_array_index(e->right, r, &idx)) return 0.0;
             if (e->left && e->left->kind == AST_EXPR_VAR &&
                 strcmp(e->left->name, "argv") == 0 && r->env->arg_vals) {
                 /* argv[i] — sayısal bağlamda string ise 0, index döndür */
                 if (idx >= 0 && idx < r->env->arg_count && r->env->arg_vals[idx])
                     return atof(r->env->arg_vals[idx]);
+                runtime_errorcf(GCL_E_SEM_OUT_OF_BOUNDS, span_of_expr(e),
+                                "argv index %d out of bounds (size %d)", idx, r->env->arg_count);
+                return 0.0;
             } else if (e->left && e->left->kind == AST_EXPR_VAR) {
                 /* Normal sayısal dizi: arr[i] → eleman değerini döndür.
                    Daha önce yalnızca argv destekleniyordu; int8 a[2]={...} gibi
                    diziler expression bağlamında hep 0 dönüyordu. */
                 Var *arr = env_find(r->env, e->left->name);
+                if (!arr) {
+                    runtime_errorcf(GCL_E_SEM_UNKNOWN_VAR, span_of_expr(e->left),
+                                    "undefined variable '%s'", e->left->name);
+                    return 0.0;
+                }
+                if (!arr->arr_vals && !arr->arr_strs && !arr->arr_members &&
+                    !arr->is_string && arr->array_size == 0) {
+                    runtime_errorcf(GCL_E_SEM_NOT_INDEXABLE, span_of_expr(e),
+                                    "'%s' of type '%s' cannot be indexed",
+                                    e->left->name, arr->decl_type ? arr->decl_type : "unknown");
+                    return 0.0;
+                }
                 if (arr && idx < 0) {
                     /* B12 — negatif index sessizdi (0.0 donerdi). */
                     runtime_errorcf(GCL_E_SEM_OUT_OF_BOUNDS, span_of_expr(e),
-                                    "negative array index %d for '%s' [GCL3010]",
+                                    "negative array index %d for '%s'",
                                     idx, e->left->name);
                 } else if (arr && idx >= 0) {
                     int bounds = arr->arr_count > 0 ? arr->arr_count : arr->array_size;
@@ -3586,7 +3978,7 @@ static double eval_expr(GclExpr *e, Runner *r) {
                        GCL_E_SEM_OUT_OF_BOUNDS tanilamasi uretilsin. */
                     if (bounds > 0 && idx >= bounds) {
                         runtime_errorcf(GCL_E_SEM_OUT_OF_BOUNDS, span_of_expr(e),
-                                        "array index %d out of bounds for '%s' (size %d) [GCL3010]",
+                                        "array index %d out of bounds for '%s' (size %d)",
                                         idx, e->left->name, bounds);
                         return 0.0;
                     }
@@ -4097,9 +4489,11 @@ static void defers_run_frame(Runner *r, int mark) {
            resource - `defer Stdio.closeFile(f)` must still close `f` while an
            error unwinds. The action is a new, deliberate call, not the tail of
            the expression that failed, so the guard must not apply to it. */
+        PendingError saved = pending_error_save();
         g_unwinding = 0;
         run_cleanup_body(s, r);
         if (g_unwinding) {
+            pending_error_dispose(&saved);
             /* The cleanup itself failed: its error REPLACES the one in flight
                and the remaining actions are skipped (Python's `finally` rule).
                The new error keeps unwinding to the nearest `try`. */
@@ -4107,6 +4501,8 @@ static void defers_run_frame(Runner *r, int mark) {
         }
         /* No new error: restore the state so the original error keeps
            unwinding outwards. */
+        if (was_unwinding) pending_error_restore(&saved);
+        pending_error_dispose(&saved);
         g_unwinding = was_unwinding;
     }
     /* Drop anything the cleanup itself registered (e.g. a `defer` inside a
@@ -4203,9 +4599,9 @@ static GclStructValue *mk_member_node(const char *name, double num, const char *
 
 /* `catch (err)` — hata nesnesini env'e baglar. Alanlar `.uye` erisimiyle
    okunur (resolve_member_chain struct yolunu kullanir):
-       err.message (metin), err.code / err.line / err.col (sayi). */
+       err.message / err.file (text), err.code / err.line / err.col / err.len (numbers). */
 static void bind_error_object(Runner *r, const char *name, const char *msg,
-                              int code, int line, int col) {
+                              int code, int line, int col, int len) {
     if (!r || !name) return;
     env_set_num(r->env, name, 0.0);
     Var *v = env_find(r->env, name);
@@ -4213,9 +4609,20 @@ static void bind_error_object(Runner *r, const char *name, const char *msg,
     if (v->members) { free_struct_members(v->members); v->members = NULL; }
     GclStructValue *head = mk_member_node("message", 0.0, msg ? msg : "");
     GclStructValue *cur = head;
-    static const char *field_names[3] = { "code", "line", "col" };
-    double field_vals[3] = { (double)code, (double)line, (double)col };
-    for (int i = 0; i < 3; i++) {
+    const char *file = rt_diags()->file;
+    int original_line = 0;
+    if (g_rt_map && line > 0 &&
+        gcl_smap_lookup(g_rt_map, line, &file, NULL, NULL, &original_line))
+        line = original_line;
+    GclStructValue *file_node = mk_member_node("file", 0.0, file ? file : "");
+    if (file_node) {
+        if (cur) cur->next = file_node;
+        else head = file_node;
+        cur = file_node;
+    }
+    static const char *field_names[4] = { "code", "line", "col", "len" };
+    double field_vals[4] = { (double)code, (double)line, (double)col, (double)len };
+    for (int i = 0; i < 4; i++) {
         GclStructValue *m = mk_member_node(field_names[i], field_vals[i], NULL);
         if (!m) continue;
         if (!cur) { head = m; cur = m; continue; }
@@ -4273,7 +4680,7 @@ static int exec_stmt(GclStmt *s, Runner *r) {
                 if (s->u.var_decl.is_global) {
                     if (v) {
                         v->is_global = 1;
-                        v->is_const = s->u.var_decl.is_const;
+                        v->is_const |= s->u.var_decl.is_const;
                     } else {
                         env_set_num(r->env, name, 0.0);
                         v = env_find(r->env, name);
@@ -4291,7 +4698,7 @@ static int exec_stmt(GclStmt *s, Runner *r) {
                 Var *gv = env_find(r->env, name);
                 if (gv) {
                     gv->is_global = 1;
-                    gv->is_const = s->u.var_decl.is_const;
+                    gv->is_const |= s->u.var_decl.is_const;
                     return 0;
                 }
             }
@@ -4301,13 +4708,26 @@ static int exec_stmt(GclStmt *s, Runner *r) {
                Aksi halde bildirim env_find ile distaki Var'i bulup degerini
                EZIYORDU: `int x = 5; { int x = 10; }` sonrasi x = 10 kaliyordu.
                `global` birlesme yolu (yukarida) bundan muaftir. */
-            if (name && !s->u.var_decl.is_global) {
+            if (s->u.var_decl.array_size > 0 && s->u.var_decl.init &&
+                s->u.var_decl.init->kind == AST_EXPR_INIT_LIST &&
+                s->u.var_decl.init->arg_count > s->u.var_decl.array_size) {
+                runtime_errorcf(GCL_E_SEM_INITIALIZER_SIZE, span_of_stmt(s),
+                                "array '%s' has capacity %d but initializer contains %d elements",
+                                name ? name : "?", s->u.var_decl.array_size,
+                                s->u.var_decl.init->arg_count);
+                return -1;
+            }
+            if (name) {
                 Var *decl = (Var *)calloc(1, sizeof(Var));
-                if (decl) {
-                    decl->name = strdup(name);
-                    env_link_var(r->env, decl);
-                    if (type && type[0]) decl->decl_type = strdup(type);
+                if (!decl || !(decl->name = strdup(name))) {
+                    free(decl);
+                    runtime_errorf(span_of_stmt(s), "out of memory declaring '%s'", name);
+                    return -1;
                 }
+                decl->is_const = s->u.var_decl.is_const;
+                decl->is_global = s->u.var_decl.is_global;
+                if (type && type[0]) decl->decl_type = strdup(type);
+                env_link_var(r->env, decl);
             }
             /* struct tipi mi? */
             if (type && strncmp(type, "struct ", 7) == 0) {
@@ -4321,7 +4741,6 @@ static int exec_stmt(GclStmt *s, Runner *r) {
                     }
                     /* array of struct */
                     int cnt = s->u.var_decl.array_size;
-                    if (s->u.var_decl.init && s->u.var_decl.init->kind == AST_EXPR_INIT_LIST) cnt = s->u.var_decl.init->arg_count;
                     env_set_num(r->env, name, 0.0);
                     Var *vv = env_find(r->env, name);
                     if (vv) {
@@ -4335,7 +4754,12 @@ static int exec_stmt(GclStmt *s, Runner *r) {
                             vv->arr_members = NULL;
                         }
                         vv->arr_count = cnt;
+                        vv->array_size = cnt;
                         vv->arr_members = (GclStructValue **)calloc((size_t)cnt, sizeof(GclStructValue *));
+                        if (!vv->arr_members) {
+                            runtime_errorf(span_of_stmt(s), "out of memory allocating struct array '%s'", name);
+                            return -1;
+                        }
                         for (int ai = 0; ai < cnt; ai++) {
                             build_members_recursive(r->env, &vv->arr_members[ai], sd);
                         }
@@ -4384,12 +4808,16 @@ static int exec_stmt(GclStmt *s, Runner *r) {
                     }
                     /* array of struct */
                     int cnt = s->u.var_decl.array_size;
-                    if (s->u.var_decl.init && s->u.var_decl.init->kind == AST_EXPR_INIT_LIST) cnt = s->u.var_decl.init->arg_count;
                     env_set_num(r->env, name, 0.0);
                     Var *vv = env_find(r->env, name);
                     if (vv) {
                         vv->arr_count = cnt;
+                        vv->array_size = cnt;
                         vv->arr_members = (GclStructValue **)calloc((size_t)cnt, sizeof(GclStructValue *));
+                        if (!vv->arr_members) {
+                            runtime_errorf(span_of_stmt(s), "out of memory allocating struct array '%s'", name);
+                            return -1;
+                        }
                         for (int ai = 0; ai < cnt; ai++) build_members_recursive(r->env, &vv->arr_members[ai], sd2);
                         if (s->u.var_decl.init && s->u.var_decl.init->kind == AST_EXPR_INIT_LIST) {
                             GclExpr *init = s->u.var_decl.init;
@@ -4511,8 +4939,6 @@ static int exec_stmt(GclStmt *s, Runner *r) {
                     }
                     /* native struct dizisi: alanları her eleman için kur */
                     int cnt = s->u.var_decl.array_size;
-                    if (s->u.var_decl.init && s->u.var_decl.init->kind == AST_EXPR_INIT_LIST)
-                        cnt = s->u.var_decl.init->arg_count;
                     env_set_num(r->env, name, 0.0);
                     Var *vv = env_find(r->env, name);
                     if (vv) {
@@ -4525,7 +4951,12 @@ static int exec_stmt(GclStmt *s, Runner *r) {
                             vv->arr_members = NULL;
                         }
                         vv->arr_count = cnt;
+                        vv->array_size = cnt;
                         vv->arr_members = (GclStructValue **)calloc((size_t)cnt, sizeof(GclStructValue *));
+                        if (!vv->arr_members) {
+                            runtime_errorf(span_of_stmt(s), "out of memory allocating struct array '%s'", name);
+                            return -1;
+                        }
                         for (int ai = 0; ai < cnt; ai++)
                             build_native_members(&vv->arr_members[ai], ns);
                         if (s->u.var_decl.init && s->u.var_decl.init->kind == AST_EXPR_INIT_LIST) {
@@ -4543,7 +4974,8 @@ static int exec_stmt(GclStmt *s, Runner *r) {
                (ör. `char name[] = "Hello";` veya `char a[] = {'A','B'};` desteklenir) */
             if (type && strcmp(type, "char") == 0 && s->u.var_decl.array_size == -1 &&
                 !(s->u.var_decl.init && (s->u.var_decl.init->kind == AST_EXPR_STRING || s->u.var_decl.init->kind == AST_EXPR_INIT_LIST))) {
-                fprintf(stderr, "Runtime error: 'char %s[]' boş boyut belirtilemez. 'char %s[32]' gibi bir boyut verin.\n", name, name);
+                runtime_errorcf(GCL_E_SEM_BAD_ARRAY_SIZE, span_of_stmt(s),
+                                "char %s[] needs an initializer or an explicit size", name);
                 return -1;
             }
             /* normal sayı/string */
@@ -4658,6 +5090,10 @@ static int exec_stmt(GclStmt *s, Runner *r) {
                                 if (vv->arr_vals) free(vv->arr_vals);
                                 if (cnt > 0) {
                                     vv->arr_vals = (double *)calloc((size_t)cnt, sizeof(double));
+                                    if (!vv->arr_vals) {
+                                        runtime_errorf(span_of_stmt(s), "out of memory allocating array '%s'", name);
+                                        return -1;
+                                    }
                                     for (int ai = 0; ai < cnt; ai++) {
                                         GclExpr *it = init->args[ai];
                                         double val = 0.0;
@@ -4706,6 +5142,10 @@ static int exec_stmt(GclStmt *s, Runner *r) {
                         size_t have = cv->str ? strlen(cv->str) + 1 : 0;
                         if (have < need) {
                             char *nb = (char *)calloc(need, 1);
+                            if (!nb) {
+                                runtime_errorf(span_of_stmt(s), "out of memory allocating char array '%s'", name);
+                                return -1;
+                            }
                             if (nb) {
                                 if (cv->str) {
                                     memcpy(nb, cv->str, have > 0 ? have - 1 : 0);
@@ -4767,15 +5207,27 @@ static int exec_stmt(GclStmt *s, Runner *r) {
                                     }
                                     if (all_strings) {
                                         vv->arr_strs = (char **)calloc((size_t)cnt + 1, sizeof(char *));
+                                        if (!vv->arr_strs) {
+                                            runtime_errorf(span_of_stmt(s), "out of memory allocating array '%s'", name);
+                                            return -1;
+                                        }
                                         for (int ai = 0; ai < cnt; ai++) vv->arr_strs[ai] = strdup(init->args[ai]->str ? init->args[ai]->str : "");
                                         vv->arr_strs[cnt] = NULL;
                                         } else if ((eff_type && strcmp(eff_type, "uint64") == 0) && all_num_with_lex) {
                                             /* preserve original numeric lexemes for unsigned 64/128 arrays */
                                             vv->arr_strs = (char **)calloc((size_t)cnt + 1, sizeof(char *));
+                                            if (!vv->arr_strs) {
+                                                runtime_errorf(span_of_stmt(s), "out of memory allocating array '%s'", name);
+                                                return -1;
+                                            }
                                             for (int ai = 0; ai < cnt; ai++) vv->arr_strs[ai] = strdup(init->args[ai]->str ? init->args[ai]->str : "0");
                                             vv->arr_strs[cnt] = NULL;
                                         } else {
                                             vv->arr_vals = (double *)calloc((size_t)cnt, sizeof(double));
+                                            if (!vv->arr_vals) {
+                                                runtime_errorf(span_of_stmt(s), "out of memory allocating array '%s'", name);
+                                                return -1;
+                                            }
                                             for (int ai = 0; ai < cnt; ai++) {
                                                 GclExpr *it = init->args[ai];
                                                 double val = 0.0;
@@ -4825,7 +5277,7 @@ static int exec_stmt(GclStmt *s, Runner *r) {
                                                          sizeof(*grown));
                         if (!grown) {
                             runtime_errorf(span_of_stmt(s),
-                                "out of memory allocating %d array elements [GCL3001]",
+                                "out of memory allocating %d array elements",
                                 declared_count);
                         } else {
                             if (vv->arr_vals) {
@@ -4928,7 +5380,7 @@ static int exec_stmt(GclStmt *s, Runner *r) {
                 if (!cond) break;
                 if (++guard > max_loop_iterations()) {
                     runtime_errorcf(GCL_E_SEM_INFINITE_LOOP, span_of_stmt(s),
-                                    "possible infinite loop (GCL3009)");
+                                    "possible infinite loop");
                     /* B34 - inside a `try` the guard is a CATCHABLE error: stop
                        this loop and let the nearest `try` pick the error up off
                        the normal channel. Outside a `try` a runaway loop cannot
@@ -4985,7 +5437,7 @@ static int exec_stmt(GclStmt *s, Runner *r) {
                 }
                 if (++guard > max_loop_iterations()) {
                     runtime_errorcf(GCL_E_SEM_INFINITE_LOOP, span_of_stmt(s),
-                                    "possible infinite loop (GCL3009)");
+                                    "possible infinite loop");
                     /* B34 - see the STMT_WHILE guard above. */
                     if (g_unwinding) break;
                     return -1;
@@ -5154,7 +5606,7 @@ static int exec_stmt(GclStmt *s, Runner *r) {
                        ve ayni adli bir dis degiskeni kalici olarak bozmaz. */
                     Var *mark = r->env->vars;
                     if (s->u.try_.err_name)
-                        bind_error_object(r, s->u.try_.err_name, msg, code, eline, ecol);
+                        bind_error_object(r, s->u.try_.err_name, msg, code, eline, ecol, g_err_len);
                     g_try_depth++;
                     run_cleanup_body(s->u.try_.catch_body, r);
                     g_try_depth--;
@@ -5166,11 +5618,14 @@ static int exec_stmt(GclStmt *s, Runner *r) {
             }
 
             if (s->u.try_.finally_body) {
+                PendingError saved = pending_error_save();
                 g_unwinding = 0;
                 g_try_depth++;
                 run_cleanup_body(s->u.try_.finally_body, r);
                 g_try_depth--;
-                if (g_unwinding) pending = 1;   /* finally hatasi oncekini ezer */
+                if (g_unwinding) pending = 1;
+                else if (pending) pending_error_restore(&saved);
+                pending_error_dispose(&saved);
             }
 
             g_unwinding = pending;
@@ -5267,6 +5722,7 @@ static int exec_stmt(GclStmt *s, Runner *r) {
                             fd->params[pi].type = src->type ? strdup(src->type) : NULL;
                         }
                     }
+                    fd->definition = span_of_stmt(s);
                     fd->body = s->u.func_decl.body; /* body AST'ye ait — deep-free AST'de */
                     fd->next = r->env->funcs;
                     r->env->funcs = fd;
@@ -5339,6 +5795,9 @@ static void env_cleanup(GclEnv *env) {
 /* Native callbacks may outlive a run. Invalidate their borrowed host state
    before freeing the environment. */
 static void cleanup_active_env(GclEnv *env) {
+    trace_release(g_error_trace);
+    g_error_trace = NULL;
+    g_call_stack = NULL;
     g_active_runner = NULL;
     g_host_api.host = NULL;
     env_cleanup(env);
@@ -5363,6 +5822,12 @@ int gcl_run_program(GclProgram *prog,
     }
     gcl_diag_list_clear(rt_diags());
     g_err_hint = NULL;
+    trace_release(g_error_trace);
+    g_error_trace = NULL;
+    g_call_stack = NULL;
+    g_call_depth = 0;
+    g_max_call_depth = 0;
+    init_stack_bounds();
     gcl_runtime_errors = 0;   /* B17: her kosu kendi hata sayaciyla baslar */
     /* try/catch durumu da her kosuda sifirlanir: onceki kosudan kalan bir
        "bekleyen hata" yeni programi etkilememelidir. */
@@ -5387,7 +5852,13 @@ int gcl_run_program(GclProgram *prog,
     GclEnv env = { 0 };
     Runner r = { 0 };
     r.env = &env;
-    if (base_dir) snprintf(env.base_dir, sizeof(env.base_dir), "%s", base_dir);
+    if (base_dir) {
+        int n = snprintf(env.base_dir, sizeof(env.base_dir), "%s", base_dir);
+        if (n < 0 || (size_t)n + sizeof("/Library") > sizeof(env.base_dir)) {
+            runtime_errorf(span_none(), "project directory path is too long");
+            return 1;
+        }
+    }
 
     /* Host API'yi YÜKLEMEDEN ÖNCE hazırla: native_load modüllere bu tabloyu
        verir, modüller de callback'leri bu yolla çağırır. */
@@ -5412,9 +5883,13 @@ int gcl_run_program(GclProgram *prog,
            `call_native_member` ayni modulu TEMBEL olarak yeniden yuklemeyi
            deneyebilir (Math/Stdio/Embed icin). */
         if (!native_load(&env, native_modules[i])) {
-            runtime_errorcf(GCL_E_SEM_UNKNOWN_MODULE, span_none(),
-                            "unknown module '%s' (#native) - module could not be loaded",
-                           native_modules[i]);
+            if (g_native_load_error[0])
+                runtime_errorcf(GCL_E_SEM_NATIVE_LOAD, span_none(),
+                                "could not load module '%s': %s", native_modules[i], g_native_load_error);
+            else
+                runtime_errorcf(GCL_E_SEM_UNKNOWN_MODULE, span_none(),
+                                "unknown module '%s' (#native) - module could not be loaded",
+                                native_modules[i]);
         }
     }
     /* NOTE: #lib/.gclib support removed — do not load GCL library bundles here. */
@@ -5497,8 +5972,12 @@ int gcl_run_program(GclProgram *prog,
         /* argc parametresi */
         if (main_fd->param_count > 0) env_set_num(&env, main_fd->params[0].name, (double)argc);
         int rc = 0;
+        RuntimeCallFrame main_frame = { main_fd->name, span_none(), main_fd->definition,
+                                        g_call_stack, NULL, GCL_FRAME_ENTRY };
+        g_call_stack = &main_frame;
         if (main_fd->body && main_fd->body->kind == STMT_BLOCK) rc = exec_block(main_fd->body, &sub);
         else if (main_fd->body) rc = exec_stmt(main_fd->body, &sub);
+        g_call_stack = main_frame.previous;
         /* B17 — main()'in donus degeri artik YOK SAYILMIYOR: exit code olur.
            exec_stmt/exec_block -1 donerse (guard/erken hata) 1'e eslenir. */
         if (rc != 0) main_rc = 1;

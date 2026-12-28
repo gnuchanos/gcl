@@ -33,7 +33,17 @@ static inline void *gcl_module_symbol(const char *library, const char *name) {
 #include <dlfcn.h>
 static inline void *gcl_module_symbol(const char *library, const char *name) {
     (void)library;
-    return name && name[0] ? dlsym(RTLD_DEFAULT, name) : NULL;
+    if (!name || !name[0]) return NULL;
+#ifdef RTLD_DEFAULT
+    return dlsym(RTLD_DEFAULT, name);
+#else
+    /* POSIX exposes the global symbol scope through dlopen(NULL). */
+    void *scope = dlopen(NULL, RTLD_LAZY);
+    if (!scope) return NULL;
+    void *symbol = dlsym(scope, name);
+    dlclose(scope);
+    return symbol;
+#endif
 }
 #endif
 

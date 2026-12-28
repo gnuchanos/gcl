@@ -35,6 +35,11 @@ typedef struct {
 int gcl_export_presets_load(const char *project_dir, GclExportPreset *presets,
                             int capacity, char *error, unsigned long error_size);
 
+/* Validate a staged template before selecting or exporting it. */
+int gcl_export_template_validate(const char *template_dir, const char *platform,
+                                 const char *architecture, char *error,
+                                 unsigned long error_size);
+
 /* Exports the project with the selected preset. The output contains the target
    executable and <project_name>.gcBundle. Returns 0 on success, -1 on error. */
 int gcl_export_project(const GclExportRequest *request,

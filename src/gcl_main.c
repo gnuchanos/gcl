@@ -1252,6 +1252,7 @@ static void usage(FILE *out) {
         "\n"
         "Project commands\n"
         "  -export <project> --preset name [options] Export with a platform template\n"
+        "  -validate-template <dir> <platform> <arch> Validate an export template\n"
         "  -build <project.gcdata> [-o dir] Build using the current runtime\n"
         "  -new <path> [project options]    Create a project\n"
         "\n"
@@ -1355,6 +1356,20 @@ int main(int argc, char **argv) {
     }
 
 #ifndef GCL_SKIP_BUNDLE
+    if (argc >= 2 && strcmp(argv[1], "-validate-template") == 0) {
+        if (argc != 5) {
+            command_usage_error("-validate-template", "expected directory, platform and architecture.",
+                                "-validate-template <dir> <linux|windows|browser> <x86_64|wasm32>");
+            return 2;
+        }
+        char error[512];
+        if (gcl_export_template_validate(argv[2], argv[3], argv[4], error, sizeof(error)) != 0) {
+            fprintf(stderr, "Error: %s\n", error);
+            return 1;
+        }
+        printf("Template valid: %s (%s, %s)\n", argv[2], argv[3], argv[4]);
+        return 0;
+    }
     if (argc >= 2 && strcmp(argv[1], "-bundle") == 0) {
         if (argc != 3) {
             fprintf(stderr, "usage: gcl -bundle file.gcBundle\n");

@@ -11,12 +11,8 @@
  * Directory contents (Library/, scripts/, assets/, etc.) are embedded into a
  * single package.
  *
- * Portability:
- *   Linux and Windows must have the same BEHAVIOR — unreadable files,
- *   unlistable directories and overly long paths are SKIPPED on BOTH
- *   platforms (the package is not corrupted). Only out-of-memory is a real
- *   error. Paths inside the bundle are ALWAYS stored with '/' (even on
- *   Windows) — so the package stays readable across platforms.
+ * Paths inside the bundle always use '/'. Unreadable files, traversal
+ * failures and paths exceeding bundle limits cause the operation to fail.
  */
 
 #include "gcbundle.h"
@@ -27,6 +23,7 @@
 #include <string.h>
 #include <sys/stat.h>
 #include <stdint.h>
+#include <errno.h>
 
 #ifdef _WIN32
 #include <windows.h>
@@ -105,9 +102,22 @@ static int has_suffix(const char *p, const char *suf) {
     return 1;
 }
 
+static int pack_path_error(const char *action, const char *path) {
+    char message[1024];
+    snprintf(message, sizeof(message), "pack: %s: %.700s", action, path ? path : "<unknown>");
+    gcb_set_error(message);
+    return -1;
+}
+
 /* Skip build artifacts and obsolete embedded runtime directories. */
 static int should_skip(const char *rel, int is_dir) {
     if (!rel || !rel[0]) return 0;
+    if (strcmp(rel, "project.gclog") == 0 || strcmp(rel, "gcl_shared.state") == 0)
+        return 1;
+    const char *basename = strrchr(rel, '/');
+    basename = basename ? basename + 1 : rel;
+    if (strncmp(basename, ".gcl-export-stage-", strlen(".gcl-export-stage-")) == 0)
+        return 1;
     /* Export products live under the project while remaining outside the
        package. Repacking a project must not recursively embed old exports. */
     if (strcmp(rel, ".gcl_exports") == 0 || strncmp(rel, ".gcl_exports/", 13) == 0)
@@ -136,17 +146,16 @@ static int entry_slot(Entry **out) {
     return 0;
 }
 
-/* Read a file and add it as a FILE entry. Skipped: 0, out of memory: -1. */
+/* Read a file and add it as a FILE entry. Return -1 on failure. */
 static int collect_file(const char *full, const char *rel) {
     if (!rel || !rel[0]) return 0;
     if (strlen(rel) >= GCB_PATH_MAX) {
-        fprintf(stderr, "[gcbundle] skipped (path too long): %s\n", rel);
-        return 0;
+        return pack_path_error("path exceeds bundle limit", rel);
     }
     if (should_skip(rel, 0)) return 0;
 
     FILE *f = fopen(full, "rb");
-    if (!f) return 0; /* An unreadable source file is skipped consistently. */
+    if (!f) return pack_path_error("cannot open source file", full);
 #ifdef _WIN32
     if (_fseeki64(f, 0, SEEK_END) != 0) { fclose(f); return -1; }
     long long file_size = _ftelli64(f);
@@ -163,14 +172,13 @@ static int collect_file(const char *full, const char *rel) {
     }
     size_t expected = (size_t)file_size;
     unsigned char *buf = (unsigned char *)malloc(expected ? expected : 1);
-    if (!buf) { fclose(f); return -1; }
+    if (!buf) { fclose(f); return pack_path_error("out of memory reading file", full); }
     size_t rd = expected ? fread(buf, 1, expected, f) : 0;
     int failed = (rd != expected) || ferror(f);
     if (fclose(f) != 0) failed = 1;
     if (failed) {
         free(buf);
-        gcb_set_error("pack: could not read source file completely");
-        return -1;
+        return pack_path_error("could not read source file completely", full);
     }
 
     Entry *e = NULL;
@@ -186,8 +194,7 @@ static int collect_file(const char *full, const char *rel) {
 static int add_dir_entry(const char *rel) {
     if (!rel || !rel[0]) return 0;
     if (strlen(rel) >= GCB_PATH_MAX) {
-        fprintf(stderr, "[gcbundle] skipped (path too long): %s\n", rel);
-        return 0;
+        return pack_path_error("path exceeds bundle limit", rel);
     }
     Entry *e = NULL;
     if (entry_slot(&e) != 0) return -1;
@@ -234,7 +241,6 @@ static int g_dir_depth = 0;
 
 static int collect_dir(const char *base, const char *rel, int skip_project_output,
                        const char *excluded_project_dir) {
-    int top_level = (!rel || rel[0] == '\0');
     const char *r = (rel && rel[0]) ? rel : "";
     if (skip_project_output &&
         (strcmp(r, "out") == 0 || strncmp(r, "out/", 4) == 0)) return 0;
@@ -249,8 +255,7 @@ static int collect_dir(const char *base, const char *rel, int skip_project_outpu
        truncates, the wrong path is stat'ed and the file/dir is SILENTLY skipped. */
     size_t need = blen + (base_has_sep ? 0 : 1) + strlen(r) + 1;
     if (need > GCB_FULL_MAX) {
-        fprintf(stderr, "[gcbundle] skipped (path too long): %s\n", r);
-        return 0;
+        return pack_path_error("source path too long", r);
     }
 
     /* Paths inside rel ALWAYS use '/'; on Windows they are converted to the
@@ -271,13 +276,13 @@ static int collect_dir(const char *base, const char *rel, int skip_project_outpu
         }
     }
     struct _stat st;
-    if (_stat(full, &st) != 0) return top_level ? -1 : 0;
+    if (_stat(full, &st) != 0) return pack_path_error("cannot inspect path", full);
     if (st.st_mode & _S_IFREG) return collect_file(full, rel);
     if (!(st.st_mode & _S_IFDIR)) return 0;
     if (excluded_project_dir && same_directory_path(full, excluded_project_dir)) return 0;
 #else
     struct stat st;
-    if (stat(full, &st) != 0) return top_level ? -1 : 0;
+    if (stat(full, &st) != 0) return pack_path_error("cannot inspect path", full);
     if (S_ISREG(st.st_mode)) return collect_file(full, rel);
     if (!S_ISDIR(st.st_mode)) return 0;
     if (excluded_project_dir && same_directory_path(full, excluded_project_dir)) return 0;
@@ -292,9 +297,7 @@ static int collect_dir(const char *base, const char *rel, int skip_project_outpu
 
     /* Infinite recursion guard (symlink/junction loop). */
     if (g_dir_depth >= GCB_MAX_DEPTH) {
-        fprintf(stderr, "[gcbundle] skipped (depth limit %d): %s\n",
-                GCB_MAX_DEPTH, r);
-        return 0;
+        return pack_path_error("directory depth limit reached", r);
     }
     g_dir_depth++;
 
@@ -303,35 +306,51 @@ static int collect_dir(const char *base, const char *rel, int skip_project_outpu
     snprintf(pattern, sizeof(pattern), "%s\\*", full);
     WIN32_FIND_DATAA ffd;
     HANDLE h = FindFirstFileA(pattern, &ffd);
-    if (h == INVALID_HANDLE_VALUE) { g_dir_depth--; return 0; }  /* skip the unlistable directory */
+    if (h == INVALID_HANDLE_VALUE) {
+        g_dir_depth--;
+        return pack_path_error("cannot list directory", full);
+    }
     do {
         if (strcmp(ffd.cFileName, ".") == 0 || strcmp(ffd.cFileName, "..") == 0) continue;
         char sub_rel[GCB_REL_MAX];
         int n = snprintf(sub_rel, sizeof(sub_rel), "%s%s%s",
                          r, r[0] ? "/" : "", ffd.cFileName);
         if (n < 0 || (size_t)n >= sizeof(sub_rel)) {
-            fprintf(stderr, "[gcbundle] skipped (rel too long): %s\n", ffd.cFileName);
-            continue;
+            FindClose(h); g_dir_depth--;
+            return pack_path_error("path exceeds bundle limit", ffd.cFileName);
         }
         if (collect_dir(base, sub_rel, skip_project_output, excluded_project_dir) != 0) { FindClose(h); g_dir_depth--; return -1; }
     } while (FindNextFileA(h, &ffd));
+    DWORD list_error = GetLastError();
     FindClose(h);
+    if (list_error != ERROR_NO_MORE_FILES) {
+        g_dir_depth--;
+        return pack_path_error("cannot finish listing directory", full);
+    }
 #else
     DIR *d = opendir(full);
-    if (!d) { g_dir_depth--; return 0; }         /* skip the unlistable directory */
+    if (!d) { g_dir_depth--; return pack_path_error("cannot list directory", full); }
     struct dirent *ent;
-    while ((ent = readdir(d)) != NULL) {
+    for (;;) {
+        errno = 0;
+        ent = readdir(d);
+        if (!ent) break;
         if (strcmp(ent->d_name, ".") == 0 || strcmp(ent->d_name, "..") == 0) continue;
         char sub_rel[GCB_REL_MAX];
         int n = snprintf(sub_rel, sizeof(sub_rel), "%s%s%s",
                          r, r[0] ? "/" : "", ent->d_name);
         if (n < 0 || (size_t)n >= sizeof(sub_rel)) {
-            fprintf(stderr, "[gcbundle] skipped (rel too long): %s\n", ent->d_name);
-            continue;
+            closedir(d); g_dir_depth--;
+            return pack_path_error("path exceeds bundle limit", ent->d_name);
         }
         if (collect_dir(base, sub_rel, skip_project_output, excluded_project_dir) != 0) { closedir(d); g_dir_depth--; return -1; }
     }
+    int list_error = errno;
     closedir(d);
+    if (list_error) {
+        g_dir_depth--;
+        return pack_path_error("cannot finish listing directory", full);
+    }
 #endif
     g_dir_depth--;
     return 0;
@@ -427,12 +446,12 @@ int gcb_pack_dir(const char *dir, const char *name, const char *out_path) {
     if (!path_is_dir(dir)) { gcb_set_error("pack: directory not found"); return -1; }
 
     entries_clear();
+    gcb_set_error("");
     if (collect_dir(dir, "", 0, NULL) != 0) {
         int too_many_entries = g_entry_count >= GCB_MAX_ENTRIES;
         entries_clear();
-        gcb_set_error(too_many_entries
-            ? "pack: too many entries for bundle reader"
-            : "pack: could not traverse directory");
+        if (too_many_entries) gcb_set_error("pack: too many entries for bundle reader");
+        else if (!gcb_last_error()[0]) gcb_set_error("pack: could not traverse directory");
         return -1;
     }
     return write_bundle(name, out_path);
@@ -449,13 +468,13 @@ int gcb_pack_project_runtime_excluding(const char *project_dir, const char *runt
     }
 
     entries_clear();
+    gcb_set_error("");
     /* Project files (scripts/, assets/, main.gcsf, ...) */
     if (collect_dir(project_dir, "", 1, excluded_project_dir) != 0) {
         int too_many_entries = g_entry_count >= GCB_MAX_ENTRIES;
         entries_clear();
-        gcb_set_error(too_many_entries
-            ? "pack: too many entries for bundle reader"
-            : "pack: could not traverse project directory");
+        if (too_many_entries) gcb_set_error("pack: too many entries for bundle reader");
+        else if (!gcb_last_error()[0]) gcb_set_error("pack: could not traverse project directory");
         return -1;
     }
     /* Runtime (all DLL/SO under Library/) — embed with the "Library" prefix.
@@ -475,9 +494,8 @@ int gcb_pack_project_runtime_excluding(const char *project_dir, const char *runt
         if (collect_dir(runtime_dir, "Library", 0, NULL) != 0) {
             int too_many_entries = g_entry_count >= GCB_MAX_ENTRIES;
             entries_clear();
-            gcb_set_error(too_many_entries
-                ? "pack: too many entries for bundle reader"
-                : "pack: could not traverse runtime directory");
+            if (too_many_entries) gcb_set_error("pack: too many entries for bundle reader");
+            else if (!gcb_last_error()[0]) gcb_set_error("pack: could not traverse runtime directory");
             return -1;
         }
     }

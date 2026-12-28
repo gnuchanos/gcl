@@ -52,10 +52,17 @@ can yield to browser events:
     cmake --build build/browser-wasm32 --parallel
     cmake --install build/browser-wasm32 --prefix templates/browser-wasm32
 
-The browser template contains index.html, gcl.js and gcl.wasm. Its HTML page
-loads the exported gcBundle into the WebAssembly virtual filesystem before
+The browser template contains index.html, gcl.js, gcl.wasm and
+Library/browser-modules.txt. Browser modules are linked into gcl.wasm. Its HTML
+page loads the exported gcBundle into the WebAssembly virtual filesystem before
 starting GCL. Serve the exported directory over HTTP(S), since browser fetch
 does not load the bundle from file:// URLs.
+
+Validate a staged template before packaging it:
+
+    gcl -validate-template templates/linux-x86_64 linux x86_64
+    gcl -validate-template templates/windows-x86_64 windows x86_64
+    gcl -validate-template templates/browser-wasm32 browser wasm32
 
 Set GCL_EXPORT_TEMPLATES_DIR to the parent folder containing the templates,
 or pass --templates to the command.
@@ -69,7 +76,10 @@ Export
 
 An export contains the target executable and project_name.gcBundle. Script
 sources remain shared between platforms. Native modules come from the selected
-template.
+template. Windows exports also include the MinGW runtime DLLs supplied by
+the template. Export files are staged before replacing existing output.
+If replacement fails, the exporter attempts to restore the previous files.
+Packaging stops with an error if a required source file cannot be read.
 
 The public C API is declared in gcl_build.h:
 

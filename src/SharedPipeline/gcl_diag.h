@@ -145,6 +145,13 @@ typedef enum {
     GCL_E_SEM_THROW          = 3014, /* an uncaught `throw` stopped the run */
     GCL_E_SEM_LOOP_CONTROL   = 3015, /* break/continue outside its loop/switch */
     GCL_E_SEM_CALL_DEPTH     = 3016, /* recursion passed the call-depth limit */
+    GCL_E_SEM_NATIVE_LOAD    = 3017, /* native library or its ABI could not be loaded */
+    GCL_E_SEM_INDEX_TYPE     = 3018, /* index is not a finite representable integer */
+    GCL_E_SEM_NOT_INDEXABLE  = 3019, /* value does not support indexing */
+    GCL_E_SEM_NOT_STRUCT     = 3020, /* member access on a non-struct value */
+    GCL_E_SEM_INITIALIZER_SIZE = 3021, /* too many elements for declared capacity */
+    GCL_E_SEM_DUPLICATE_FUNCTION = 3022, /* function defined more than once */
+    GCL_E_SEM_DUPLICATE_PARAM = 3023, /* parameter name repeated in a function */
 
     /* --- preprocessor / project (GCL4xxx) --- */
     GCL_E_PP_INCLUDE_NOT_FOUND = 4001, /* #include target was not found */
@@ -175,6 +182,23 @@ typedef struct {
     char   *label;   /* owned; shown as "= note: <label>" above its own frame */
 } GclDiagRelated;
 
+/* A physical source location in a runtime call trace. Strings are owned by
+   the diagnostic. A missing call location denotes an entry point or callback. */
+typedef enum {
+    GCL_FRAME_CALL = 0,
+    GCL_FRAME_ENTRY,
+    GCL_FRAME_CALLBACK
+} GclDiagFrameKind;
+
+typedef struct {
+    GclDiagFrameKind kind;
+    char *function;
+    char *call_file;
+    GclSpan call_span;
+    char *definition_file;
+    GclSpan definition_span;
+} GclDiagFrame;
+
 /* ---------- one diagnostic ---------- */
 
 typedef struct {
@@ -187,6 +211,10 @@ typedef struct {
     char *hint;      /* owned; may be NULL */
     int related_count;
     GclDiagRelated related[GCL_DIAG_MAX_RELATED];
+    GclDiagFrame *frames;
+    int frame_count;
+    int frames_omitted;
+    int frame_gap_after;
 } GclDiag;
 
 /* ---------- sink ---------- */
@@ -218,6 +246,10 @@ void gcl_diag_hint(GclDiag *d, const char *fmt, ...);
 
 /* Add a secondary location with its own label. Ignored once the cap is hit. */
 void gcl_diag_relate(GclDiag *d, GclSpan span, const char *fmt, ...);
+/* Append an owned call frame, ordered from the failing function outwards. */
+int gcl_diag_add_frame(GclDiag *d, GclDiagFrameKind kind, const char *function,
+                       const char *call_file, GclSpan call_span,
+                       const char *definition_file, GclSpan definition_span);
 
 int gcl_diag_count(const GclDiagList *dl);
 int gcl_diag_error_count(const GclDiagList *dl);

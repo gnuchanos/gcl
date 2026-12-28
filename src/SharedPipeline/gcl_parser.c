@@ -24,6 +24,9 @@
 #include <stdlib.h>
 #include <string.h>
 #include <stdio.h>
+#include <limits.h>
+#include <stdint.h>
+#include <math.h>
 
 typedef struct {
     GclToken *toks;
@@ -93,6 +96,45 @@ static GclDiag *parse_error(Parser *p, GclDiagCode code, GclSpan span,
 /* Shim for the sites that only have a sentence to offer. */
 static void set_err(Parser *p, const char *m) {
     parse_error(p, GCL_E_PARSE_UNEXPECTED_TOKEN, span_of(peek(p)), "%s", m);
+}
+
+/* Preserve the old allocation on failure. Callers check p->err before
+   appending, so partially constructed nodes remain safe to destroy. */
+static void *parser_resize(Parser *p, void *old, size_t count, size_t size) {
+    if (count > SIZE_MAX / size) {
+        set_err(p, "parser allocation size overflow");
+        return old;
+    }
+    void *grown = realloc(old, count * size);
+    if (!grown) {
+        set_err(p, "out of memory while growing parser array");
+        return old;
+    }
+    return grown;
+}
+static int parser_capacity(Parser *p, int cap, int initial) {
+    if (cap > INT_MAX / 2) {
+        set_err(p, "parser array capacity exceeded");
+        return 0;
+    }
+    return cap ? cap * 2 : initial;
+}
+static void free_expr(GclExpr *e);
+static void free_stmt(GclStmt *s);
+
+
+/* Array dimensions are stored as int. Validate before conversion. */
+static int parse_array_extent(Parser *p) {
+    GclToken *token = peek(p);
+    double value = token->num;
+    if (!isfinite(value) || value < 1 || value > INT_MAX || floor(value) != value) {
+        parse_error(p, GCL_E_PARSE_EXPECTED_ARRAY_SIZE, span_of(token),
+                    "array size must be an integer in [1, %d], got %.17g", INT_MAX, value);
+        advance(p);
+        return 0;
+    }
+    advance(p);
+    return (int)value;
 }
 
 /* Find bracket tokens that were opened but never closed, scanning the tokens
@@ -179,6 +221,14 @@ static void stamp_expr_from(GclExpr *dst, const GclExpr *src) {
     dst->line = src->line;
     dst->col = src->col;
     dst->len = src->len;
+}
+
+/* Cover both operands when they are on the same source line. */
+static void stamp_expr_range(GclExpr *dst, const GclExpr *first, const GclExpr *last) {
+    stamp_expr_from(dst, first);
+    if (dst && first && last && first->line > 0 && first->line == last->line &&
+        last->col >= first->col && last->len > 0)
+        dst->len = last->col - first->col + last->len;
 }
 
 static void stamp_stmt(GclStmt *s, const GclToken *t) {
@@ -368,6 +418,7 @@ static GclExpr *parse_primary_raw(Parser *p) {
            lvalue'yu yazar ve yeni değeri döndürür). */
         GclExpr *e = new_expr(AST_EXPR_PREINC);
         if (e) {
+            stamp_expr(e, t);
             e->left = target;
             e->op = (op == TOK_PLUSPLUS) ? OP_ADD : OP_SUB;
         }
@@ -411,6 +462,7 @@ static GclExpr *parse_primary_raw(Parser *p) {
             GclExpr *right = parse_expr(p, 9);
             GclExpr *e = new_expr(AST_EXPR_UNOP);
             if (e) {
+                stamp_expr(e, t);
                 e->left = NULL;
                 e->right = right;
                 e->op = OP_BITNOT;  /* ~ — bitwise NOT or BIT_XOR */
@@ -421,8 +473,8 @@ static GclExpr *parse_primary_raw(Parser *p) {
         free(alias_name);
     }
     if (t->type == TOK_IDENT || t->type == TOK_KEYWORD || t->type == TOK_TYPE_NAME) {
-        if (t->type == TOK_KEYWORD && t->len == 4 && strncmp(t->lexeme, "true", 4) == 0) { advance(p); GclExpr *e = new_expr(AST_EXPR_FLOAT); if (e) e->num = 1; return e; }
-        if (t->type == TOK_KEYWORD && t->len == 5 && strncmp(t->lexeme, "false", 5) == 0) { advance(p); GclExpr *e = new_expr(AST_EXPR_FLOAT); if (e) e->num = 0; return e; }
+        if (t->type == TOK_KEYWORD && t->len == 4 && strncmp(t->lexeme, "true", 4) == 0) { advance(p); GclExpr *e = new_expr(AST_EXPR_FLOAT); if (e) { e->num = 1; stamp_expr(e, t); } return e; }
+        if (t->type == TOK_KEYWORD && t->len == 5 && strncmp(t->lexeme, "false", 5) == 0) { advance(p); GclExpr *e = new_expr(AST_EXPR_FLOAT); if (e) { e->num = 0; stamp_expr(e, t); } return e; }
         /* A multi-word builtin type name in EXPRESSION position. The only place
            it is legal is a `sizeof` argument — `sizeof(long long)`,
            `sizeof(unsigned int)`, `sizeof(long double)` — but the lexer emits
@@ -469,6 +521,8 @@ static GclExpr *parse_primary_raw(Parser *p) {
                     m->left = e;
                     m->member_name = tok_str(mt);
                     stamp_expr_from(m, e);
+                    if (m->line == mt->line && mt->col >= m->col)
+                        m->len = mt->col - m->col + (int)mt->len;
                 }
                 e = m;
                 continue;
@@ -481,6 +535,12 @@ static GclExpr *parse_primary_raw(Parser *p) {
                 if (arr) {
                     arr->left = e;
                     arr->right = idx;
+                    stamp_expr_range(arr, e, idx);
+                    if (p->pos > 0) {
+                        const GclToken *end = &p->toks[p->pos - 1];
+                        if (arr->line == end->line && end->col >= arr->col)
+                            arr->len = end->col - arr->col + (int)end->len;
+                    }
                 }
                 e = arr;
                 continue;
@@ -504,10 +564,11 @@ static GclExpr *parse_primary_raw(Parser *p) {
             if (!check(p, TOK_RPAREN)) {
                 for (;;) {
                     GclExpr *arg = parse_expr(p, 0);
-                    if (p->err) break;
+                    if (p->err) { free_expr(arg); break; }
                     if (call->arg_count >= cap) {
-                        cap = cap ? cap * 2 : 4;
-                        call->args = (GclExpr **)realloc(call->args, (size_t)cap * sizeof(GclExpr *));
+                        cap = parser_capacity(p, cap, 4);
+                        if (!p->err) call->args = parser_resize(p, call->args, (size_t)cap, sizeof(*call->args));
+                        if (p->err) { free_expr(arg); break; }
                     }
                     call->args[call->arg_count++] = arg;
                     if (!match(p, TOK_COMMA)) break;
@@ -526,6 +587,11 @@ static GclExpr *parse_primary_raw(Parser *p) {
                 err_expect_close(p, buf, GCL_E_PARSE_EXPECTED_CLOSE,
                                  TOK_LPAREN, TOK_RPAREN);
             }
+            if (call && p->pos > 0) {
+                const GclToken *end = &p->toks[p->pos - 1];
+                if (call->line == end->line && end->col >= call->col)
+                    call->len = end->col - call->col + (int)end->len;
+            }
             e = call;
         }
         /* postfix ++ / -- — B9: DEĞERİ ESKİ değerdir (C semantiği).
@@ -538,6 +604,7 @@ static GclExpr *parse_primary_raw(Parser *p) {
             advance(p);
             GclExpr *inc = new_expr(AST_EXPR_POSTINC);
             if (inc) {
+                stamp_expr_from(inc, e);
                 inc->left = e;
                 inc->op = (op == TOK_PLUSPLUS) ? OP_ADD : OP_SUB;
             }
@@ -553,6 +620,7 @@ static GclExpr *parse_primary_raw(Parser *p) {
         advance(p);
         GclExpr *e = new_expr(AST_EXPR_INIT_LIST);
         if (!e) return NULL;
+        stamp_expr(e, t);
         int cap = 0;
         while (!check(p, TOK_RBRACE) && !check(p, TOK_EOF)) {
             GclExpr *item;
@@ -583,10 +651,11 @@ static GclExpr *parse_primary_raw(Parser *p) {
                 /* pozisyonel: { 20, 30.5, "world", "ALPHA" } */
                 item = parse_expr(p, 0);
             }
-            if (p->err) break;
+            if (p->err) { free_expr(item); break; }
             if (e->arg_count >= cap) {
-                cap = cap ? cap * 2 : 4;
-                e->args = (GclExpr **)realloc(e->args, (size_t)cap * sizeof(GclExpr *));
+                cap = parser_capacity(p, cap, 4);
+                if (!p->err) e->args = parser_resize(p, e->args, (size_t)cap, sizeof(*e->args));
+                if (p->err) { free_expr(item); break; }
             }
             e->args[e->arg_count++] = item;
             if (!match(p, TOK_COMMA)) break;
@@ -669,6 +738,7 @@ static GclExpr *parse_primary_raw(Parser *p) {
         GclExpr *right = parse_expr(p, 9);
         GclExpr *e = new_expr(AST_EXPR_UNOP);
         if (e) {
+            stamp_expr(e, t);
             e->left = NULL;
             e->right = right;
             if (op == TOK_MINUS) e->op = OP_SUB;
@@ -835,7 +905,7 @@ static GclExpr *parse_expr_binary(Parser *p, int min_prec) {
         GclBinOp bop = to_binop(resolved_op != TOK_EOF ? resolved_op : t->type);
         GclExpr *right = parse_expr_binary(p, prec + 1);
         GclExpr *e = new_expr(AST_EXPR_BINOP);
-        if (e) { e->left = left; e->right = right; e->op = bop; }
+        if (e) { e->left = left; e->right = right; e->op = bop; stamp_expr_range(e, left, right); }
         left = e;
         if (p->err) break;
     }
@@ -892,7 +962,7 @@ static GclExpr *parse_assign_raw(Parser *p) {
     if (match(p, TOK_ASSIGN)) {
         GclExpr *right = parse_assign(p);
         GclExpr *e = new_expr(AST_EXPR_ASSIGN);
-        if (e) { e->left = left; e->right = right; }
+        if (e) { e->left = left; e->right = right; stamp_expr_range(e, left, right); }
         return e;
     }
     /* Compound assignment: `a op= b` is rewritten to `a = (a op b)`.
@@ -918,7 +988,11 @@ static GclExpr *parse_assign_raw(Parser *p) {
             op == TOK_OREQ      ? OP_BITOR : OP_BITXOR;
         if (e) {
             GclExpr *bin = new_expr(AST_EXPR_BINOP);
-            if (bin) { bin->left = clone_expr(left); bin->right = right; bin->op = bop; }
+            if (bin) {
+                bin->left = clone_expr(left); bin->right = right; bin->op = bop;
+                stamp_expr_range(bin, left, right);
+            }
+            stamp_expr_range(e, left, right);
             e->left = left;
             e->right = bin;
         }
@@ -975,7 +1049,7 @@ static char *parse_type_name(Parser *p) {
 /* collect a switch case body: until the next case/default/} */
 static GclStmt *parse_case_body(Parser *p) {
     GclStmt *blk = (GclStmt *)calloc(1, sizeof(GclStmt));
-    if (!blk) return NULL;
+    if (!blk) { set_err(p, "out of memory while creating block"); return NULL; }
     blk->kind = STMT_BLOCK;
     int cap = 0;
     while (!check(p, TOK_RBRACE) && !check(p, TOK_EOF)) {
@@ -985,8 +1059,9 @@ static GclStmt *parse_case_body(Parser *p) {
         GclStmt *st = parse_stmt(p);
         if (!st) break;
         if (blk->u.block.count >= cap) {
-            cap = cap ? cap * 2 : 8;
-            blk->u.block.stmts = (GclStmt **)realloc(blk->u.block.stmts, (size_t)cap * sizeof(GclStmt *));
+            cap = parser_capacity(p, cap, 8);
+            if (!p->err) blk->u.block.stmts = parser_resize(p, blk->u.block.stmts, (size_t)cap, sizeof(*blk->u.block.stmts));
+            if (p->err) { free_stmt(st); break; }
         }
         blk->u.block.stmts[blk->u.block.count++] = st;
     }
@@ -996,7 +1071,7 @@ static GclStmt *parse_case_body(Parser *p) {
 static GclStmt *parse_block(Parser *p) {
     if (!match(p, TOK_LBRACE)) { set_err(p, "expected '{'"); return NULL; }
     GclStmt *blk = (GclStmt *)calloc(1, sizeof(GclStmt));
-    if (!blk) return NULL;
+    if (!blk) { set_err(p, "out of memory while creating block"); return NULL; }
     blk->kind = STMT_BLOCK;
     int cap = 0;
     while (!check(p, TOK_RBRACE) && !check(p, TOK_EOF)) {
@@ -1004,8 +1079,9 @@ static GclStmt *parse_block(Parser *p) {
         GclStmt *s = parse_stmt(p);
         if (!s) break;
         if (blk->u.block.count >= cap) {
-            cap = cap ? cap * 2 : 8;
-            blk->u.block.stmts = (GclStmt **)realloc(blk->u.block.stmts, (size_t)cap * sizeof(GclStmt *));
+            cap = parser_capacity(p, cap, 8);
+            if (!p->err) blk->u.block.stmts = parser_resize(p, blk->u.block.stmts, (size_t)cap, sizeof(*blk->u.block.stmts));
+            if (p->err) { free_stmt(s); break; }
         }
         blk->u.block.stmts[blk->u.block.count++] = s;
     }
@@ -1046,7 +1122,10 @@ static int kw_eq(const GclToken *t, const char *word) {
 static int func_decl_params_reserve(GclFuncDecl *fd, int *cap, int want) {
     if (want <= *cap) return 1;
     int new_cap = *cap > 0 ? *cap : 4;
-    while (new_cap < want) new_cap *= 2;
+    while (new_cap < want) {
+        if (new_cap > INT_MAX / 2) return 0;
+        new_cap *= 2;
+    }
     /* Temporary pointer: on failure the old array (and *cap) stay valid. */
     GclParam *grown = (GclParam *)realloc(fd->params, (size_t)new_cap * sizeof(GclParam));
     if (!grown) return 0;
@@ -1213,23 +1292,32 @@ static GclStmt *parse_stmt_raw(Parser *p) {
             }
         }
         if (!match(p, TOK_RPAREN)) set_err(p, "expected ')' after switch condition");
-        match(p, TOK_LBRACE);
+        if (!match(p, TOK_LBRACE)) set_err(p, "expected '{' after switch condition");
+        int case_cap = 0;
         while (!check(p, TOK_RBRACE) && !check(p, TOK_EOF) && !p->err) {
             int __switch_before = p->pos;
             if (check(p, TOK_KEYWORD) && peek(p)->len == 4 && strncmp(peek(p)->lexeme, "case", 4) == 0) {
                 advance(p);
                 GclExpr *val = parse_expr(p, 0);
-                match(p, TOK_COLON);
+                if (!match(p, TOK_COLON)) set_err(p, "expected ':' after case");
+                if (p->err) { free_expr(val); break; }
                 GclStmt *body = parse_case_body(p);
-                s->u.switch_.case_vals = (GclExpr **)realloc(s->u.switch_.case_vals, (size_t)(s->u.switch_.case_count + 1) * sizeof(GclExpr *));
-                s->u.switch_.cases = (GclStmt **)realloc(s->u.switch_.cases, (size_t)(s->u.switch_.case_count + 1) * sizeof(GclStmt *));
+                if (p->err || !body) { free_expr(val); free_stmt(body); if (!p->err) set_err(p, "out of memory while parsing case"); break; }
+                if (s->u.switch_.case_count >= case_cap) {
+                    case_cap = parser_capacity(p, case_cap, 4);
+                    if (!p->err) s->u.switch_.case_vals = parser_resize(p, s->u.switch_.case_vals, (size_t)case_cap, sizeof(*s->u.switch_.case_vals));
+                    if (!p->err) s->u.switch_.cases = parser_resize(p, s->u.switch_.cases, (size_t)case_cap, sizeof(*s->u.switch_.cases));
+                    if (p->err) { free_expr(val); free_stmt(body); break; }
+                }
                 s->u.switch_.case_vals[s->u.switch_.case_count] = val;
                 s->u.switch_.cases[s->u.switch_.case_count] = body;
                 s->u.switch_.case_count++;
             } else if (check(p, TOK_KEYWORD) && peek(p)->len == 7 && strncmp(peek(p)->lexeme, "default", 7) == 0) {
                 advance(p);
-                match(p, TOK_COLON);
+                if (s->u.switch_.default_case) { set_err(p, "duplicate default in switch"); break; }
+                if (!match(p, TOK_COLON)) { set_err(p, "expected ':' after default"); break; }
                 s->u.switch_.default_case = parse_case_body(p);
+                if (!s->u.switch_.default_case) set_err(p, "out of memory while parsing default");
             } else {
                 /* switch {} icinde case/default DISINDA kalan ifade: ayristirilir
                    ve atilir. Eski `free(cs)` YALNIZ dugumu birakiyordu; ifade
@@ -1246,7 +1334,7 @@ static GclStmt *parse_stmt_raw(Parser *p) {
                 break;
             }
         }
-        match(p, TOK_RBRACE);
+        if (!match(p, TOK_RBRACE)) set_err(p, "expected '}' after switch");
         return s;
     }
     /* try { ... } catch (err) { ... } finally { ... }
@@ -1384,9 +1472,10 @@ static GclStmt *parse_stmt_raw(Parser *p) {
                         }
                         if (peek(p)->type == TOK_IDENT) {
                             if (sd->u.struct_info.member_count >= cap) {
-                                cap = cap ? cap * 2 : 4;
-                                sd->u.struct_info.member_names = (char **)realloc(sd->u.struct_info.member_names, (size_t)cap * sizeof(char *));
-                                sd->u.struct_info.member_types = (char **)realloc(sd->u.struct_info.member_types, (size_t)cap * sizeof(char *));
+                                cap = parser_capacity(p, cap, 4);
+                                if (!p->err) sd->u.struct_info.member_names = parser_resize(p, sd->u.struct_info.member_names, (size_t)cap, sizeof(char *));
+                                if (!p->err) sd->u.struct_info.member_types = parser_resize(p, sd->u.struct_info.member_types, (size_t)cap, sizeof(char *));
+                                if (p->err) { free(mtype); break; }
                             }
                             sd->u.struct_info.member_names[sd->u.struct_info.member_count] = tok_str(peek(p));
                             sd->u.struct_info.member_types[sd->u.struct_info.member_count] = mtype;
@@ -1430,8 +1519,9 @@ static GclStmt *parse_stmt_raw(Parser *p) {
                     while (!check(p, TOK_RBRACE) && !check(p, TOK_EOF)) {
                         if (peek(p)->type == TOK_IDENT || peek(p)->type == TOK_KEYWORD) {
                             if (en->u.enum_info.const_count >= cap) {
-                                cap = cap ? cap * 2 : 4;
-                                en->u.enum_info.const_names = (char **)realloc(en->u.enum_info.const_names, (size_t)cap * sizeof(char *));
+                                cap = parser_capacity(p, cap, 4);
+                                if (!p->err) en->u.enum_info.const_names = parser_resize(p, en->u.enum_info.const_names, (size_t)cap, sizeof(char *));
+                            if (p->err) break;
                             }
                             en->u.enum_info.const_names[en->u.enum_info.const_count++] = tok_str(peek(p));
                             advance(p);
@@ -1480,8 +1570,9 @@ static GclStmt *parse_stmt_raw(Parser *p) {
                 while (!check(p, TOK_RBRACE) && !check(p, TOK_EOF)) {
                     if (peek(p)->type == TOK_IDENT || peek(p)->type == TOK_KEYWORD) {
                         if (s->u.enum_info.const_count >= cap) {
-                            cap = cap ? cap * 2 : 4;
-                            s->u.enum_info.const_names = (char **)realloc(s->u.enum_info.const_names, (size_t)cap * sizeof(char *));
+                            cap = parser_capacity(p, cap, 4);
+                            if (!p->err) s->u.enum_info.const_names = parser_resize(p, s->u.enum_info.const_names, (size_t)cap, sizeof(char *));
+                            if (p->err) break;
                         }
                         s->u.enum_info.const_names[s->u.enum_info.const_count++] = tok_str(peek(p));
                         advance(p);
@@ -1550,9 +1641,10 @@ static GclStmt *parse_stmt_raw(Parser *p) {
                     }
                     if (peek(p)->type == TOK_IDENT) {
                         if (s->u.struct_info.member_count >= cap) {
-                            cap = cap ? cap * 2 : 4;
-                            s->u.struct_info.member_names = (char **)realloc(s->u.struct_info.member_names, (size_t)cap * sizeof(char *));
-                            s->u.struct_info.member_types = (char **)realloc(s->u.struct_info.member_types, (size_t)cap * sizeof(char *));
+                            cap = parser_capacity(p, cap, 4);
+                            if (!p->err) s->u.struct_info.member_names = parser_resize(p, s->u.struct_info.member_names, (size_t)cap, sizeof(char *));
+                            if (!p->err) s->u.struct_info.member_types = parser_resize(p, s->u.struct_info.member_types, (size_t)cap, sizeof(char *));
+                            if (p->err) { free(mtype); break; }
                         }
                         s->u.struct_info.member_names[s->u.struct_info.member_count] = tok_str(peek(p));
                         s->u.struct_info.member_types[s->u.struct_info.member_count] = mtype;
@@ -1591,8 +1683,7 @@ static GclStmt *parse_stmt_raw(Parser *p) {
                 /* array dimensions (optional) */
                 if (match(p, TOK_LBRACKET)) {
                     if (check(p, TOK_NUMBER)) {
-                        s->u.var_decl.array_size = (int)peek(p)->num;
-                        advance(p);
+                        s->u.var_decl.array_size = parse_array_extent(p);
                     } else if (check(p, TOK_RBRACKET)) {
                         s->u.var_decl.array_size = -1;
                     } else {
@@ -1601,8 +1692,7 @@ static GclStmt *parse_stmt_raw(Parser *p) {
                     match(p, TOK_RBRACKET);
                     if (match(p, TOK_LBRACKET)) {
                         if (check(p, TOK_NUMBER)) {
-                            s->u.var_decl.array_inner = (int)peek(p)->num;
-                            advance(p);
+                            s->u.var_decl.array_inner = parse_array_extent(p);
                         } else if (check(p, TOK_RBRACKET)) {
                             s->u.var_decl.array_inner = -1;
                         } else {
@@ -1775,8 +1865,7 @@ static GclStmt *parse_stmt_raw(Parser *p) {
             s->u.var_decl.array_inner = 0;
             if (match(p, TOK_LBRACKET)) {
                 if (check(p, TOK_NUMBER)) {
-                    s->u.var_decl.array_size = (int)peek(p)->num;
-                    advance(p);
+                    s->u.var_decl.array_size = parse_array_extent(p);
                 } else if (check(p, TOK_RBRACKET)) {
                     s->u.var_decl.array_size = -1; /* boş [] */
                 } else {
@@ -1788,8 +1877,7 @@ static GclStmt *parse_stmt_raw(Parser *p) {
                     /* parse inner dimension but keep as array_inner */
                     if (match(p, TOK_LBRACKET)) {
                         if (check(p, TOK_NUMBER)) {
-                            s->u.var_decl.array_inner = (int)peek(p)->num;
-                            advance(p);
+                            s->u.var_decl.array_inner = parse_array_extent(p);
                         } else if (check(p, TOK_RBRACKET)) {
                             s->u.var_decl.array_inner = -1; /* empty inner */
                         } else {

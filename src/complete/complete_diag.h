@@ -22,6 +22,9 @@ extern "C" {
  * On mismatch, out->have_diagnostic = 1 and out->diag_message is filled in.
  * Otherwise it leaves the diagnostic fields in out unchanged.
  */
+void gcl_diag_check_semantic(const char *text, size_t text_len, size_t cursor,
+                             GclCompletionResult *out);
+
 void gcl_diag_check_printf(const char *text, size_t text_len, size_t cursor,
                            GclCompletionResult *out);
 

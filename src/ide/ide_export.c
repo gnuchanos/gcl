@@ -6,8 +6,10 @@
 #include <string.h>
 #include <sys/stat.h>
 #include <errno.h>
+#include <stdint.h>
 #ifdef _WIN32
 #include <io.h>
+#include <direct.h>
 #include <process.h>
 #else
 #include <dirent.h>
@@ -33,21 +35,11 @@ static int is_dir(const char *path) {
 }
 
 static int template_valid(const char *path, int target) {
-    char item[4096];
-    if (!path || !path[0]) return 0;
-    if (target == 2) {
-        const char *files[] = { "index.html", "gcl.js", "gcl.wasm", "Library/browser-modules.txt" };
-        for (size_t i = 0; i < sizeof(files) / sizeof(files[0]); ++i) {
-            if (snprintf(item, sizeof(item), "%s/%s", path, files[i]) >= (int)sizeof(item) ||
-                !is_file(item)) return 0;
-        }
-        return 1;
-    }
-    const char *exe = target == 1 ? "gcl.exe" : "gcl";
-    if (snprintf(item, sizeof(item), "%s/%s", path, exe) >= (int)sizeof(item) ||
-        !is_file(item)) return 0;
-    if (snprintf(item, sizeof(item), "%s/Library", path) >= (int)sizeof(item)) return 0;
-    return is_dir(item);
+    static const char *platforms[] = { "linux", "windows", "browser" };
+    if (target < 0 || target >= 3) return 0;
+    return gcl_export_template_validate(path, platforms[target],
+                                       target == 2 ? "wasm32" : "x86_64",
+                                       NULL, 0) == 0;
 }
 
 static int try_template(Editor *ed, const char *path) {
@@ -110,59 +102,162 @@ static int find_template_zip(const char *folder, int target,
 #endif
 }
 
+static int template_zip_hash(const char *path, uint64_t *result) {
+    unsigned char buffer[65536];
+    uint64_t hash = UINT64_C(14695981039346656037);
+    FILE *file = fopen(path, "rb");
+    if (!file) return 0;
+    size_t count;
+    while ((count = fread(buffer, 1, sizeof(buffer), file)) != 0) {
+        for (size_t i = 0; i < count; ++i) {
+            hash ^= buffer[i];
+            hash *= UINT64_C(1099511628211);
+        }
+    }
+    int ok = !ferror(file);
+    fclose(file);
+    *result = hash;
+    return ok;
+}
+
+static int ensure_template_cache(const char *path) {
+#ifdef _WIN32
+    return gcl_ensure_dir(path) == 0 && is_dir(path);
+#else
+    struct stat st;
+    if (mkdir(path, 0700) != 0 && errno != EEXIST) return 0;
+    return lstat(path, &st) == 0 && S_ISDIR(st.st_mode) &&
+           st.st_uid == getuid() && (st.st_mode & 0077) == 0;
+#endif
+}
+
+static void remove_template_stage(const char *path) {
+    if (gcl_clear_dir_contents(path) != 0) return;
+#ifdef _WIN32
+    _rmdir(path);
+#else
+    rmdir(path);
+#endif
+}
+
 static int extract_template_zip(const char *zip_path, int target,
-                                char *out, size_t out_size) {
-    char root[4096];
-    char destination[4096];
+                                char *out, size_t out_size,
+                                char *error, size_t error_size) {
+    char root[4096], destination[4096], stage[4096];
+    uint64_t hash;
 #ifdef _WIN32
     const char *temp = getenv("TEMP");
     if (!temp || !temp[0]) temp = ".";
+    unsigned long process_id = (unsigned long)_getpid();
 #else
     const char *temp = getenv("TMPDIR");
     if (!temp || !temp[0]) temp = "/tmp";
+    unsigned long process_id = (unsigned long)getpid();
 #endif
-    if (snprintf(root, sizeof(root), "%s/gcl-export-templates", temp) >= (int)sizeof(root) ||
-        snprintf(destination, sizeof(destination), "%s/%s", root,
-                 export_presets[target]) >= (int)sizeof(destination)) return 0;
-    if (gcl_ensure_dir(root) != 0 || gcl_ensure_dir(destination) != 0 ||
-        gcl_clear_dir_contents(destination) != 0) return 0;
+    if (!template_zip_hash(zip_path, &hash)) {
+        snprintf(error, error_size, "Cannot read template ZIP");
+        return 0;
+    }
 #ifdef _WIN32
-    intptr_t rc = _spawnlp(_P_WAIT, "tar.exe", "tar.exe", "-xf", zip_path,
-                           "-C", destination, NULL);
-    if (rc != 0) return 0;
+    int root_length = snprintf(root, sizeof(root), "%s/gcl-export-templates", temp);
+#else
+    int root_length = snprintf(root, sizeof(root), "%s/gcl-export-templates-%lu",
+                               temp, (unsigned long)getuid());
+#endif
+    if (root_length < 0 || root_length >= (int)sizeof(root) ||
+        snprintf(destination, sizeof(destination), "%s/%s-%016llx", root,
+                 export_presets[target], (unsigned long long)hash) >= (int)sizeof(destination) ||
+        !ensure_template_cache(root)) {
+        snprintf(error, error_size, "Cannot create template cache");
+        return 0;
+    }
+    if (template_valid(destination, target)) {
+        if (snprintf(out, out_size, "%s", destination) >= (int)out_size) return 0;
+        return 1;
+    }
+    /* Extract into a new directory so another IDE or a failed selection cannot
+       erase a template that is already in use. */
+    int created = 0;
+    for (unsigned int attempt = 0; attempt < 100; ++attempt) {
+        if (snprintf(stage, sizeof(stage), "%s/.%s-%016llx-%lu-%u", root,
+                     export_presets[target], (unsigned long long)hash,
+                     process_id, attempt) >= (int)sizeof(stage)) break;
+#ifdef _WIN32
+        if (_mkdir(stage) == 0) { created = 1; break; }
+#else
+        if (mkdir(stage, 0700) == 0) { created = 1; break; }
+#endif
+        if (errno != EEXIST) break;
+    }
+    if (!created) {
+        snprintf(error, error_size, "Cannot create template staging directory");
+        return 0;
+    }
+    int extracted = 0;
+#ifdef _WIN32
+    /* The Windows CRT joins spawn arguments into a command line. Quote paths
+       explicitly so template ZIPs in folders with spaces are extracted intact. */
+    char quoted_zip[4098], quoted_stage[4098];
+    if (snprintf(quoted_zip, sizeof(quoted_zip), "\"%s\"", zip_path) < (int)sizeof(quoted_zip) &&
+        snprintf(quoted_stage, sizeof(quoted_stage), "\"%s\"", stage) < (int)sizeof(quoted_stage)) {
+        intptr_t rc = _spawnlp(_P_WAIT, "tar.exe", "tar.exe", "-xf", quoted_zip,
+                               "-C", quoted_stage, NULL);
+        extracted = rc == 0;
+    }
 #else
     pid_t child = fork();
-    if (child < 0) return 0;
+    int status = 0;
+    pid_t waited = -1;
     if (child == 0) {
-        execlp("unzip", "unzip", "-oq", zip_path, "-d", destination, (char *)NULL);
+        execlp("unzip", "unzip", "-oq", zip_path, "-d", stage, (char *)NULL);
         _exit(127);
     }
-    int status = 0;
-    pid_t waited;
-    do { waited = waitpid(child, &status, 0); } while (waited < 0 && errno == EINTR);
-    if (waited != child || !WIFEXITED(status) || WEXITSTATUS(status) != 0) {
+    if (child > 0) {
+        do { waited = waitpid(child, &status, 0); } while (waited < 0 && errno == EINTR);
+        extracted = waited == child && WIFEXITED(status) && WEXITSTATUS(status) == 0;
+    }
+    if (!extracted) {
         child = fork();
-        if (child < 0) return 0;
         if (child == 0) {
-            execlp("bsdtar", "bsdtar", "-xf", zip_path, "-C", destination, (char *)NULL);
+            execlp("bsdtar", "bsdtar", "-xf", zip_path, "-C", stage, (char *)NULL);
             _exit(127);
         }
-        do { waited = waitpid(child, &status, 0); } while (waited < 0 && errno == EINTR);
-        if (waited != child || !WIFEXITED(status) || WEXITSTATUS(status) != 0) return 0;
+        if (child > 0) {
+            do { waited = waitpid(child, &status, 0); } while (waited < 0 && errno == EINTR);
+            extracted = waited == child && WIFEXITED(status) && WEXITSTATUS(status) == 0;
+        }
     }
 #endif
-    if (!template_valid(destination, target)) return 0;
-    snprintf(out, out_size, "%s", destination);
+    if (!extracted) {
+        remove_template_stage(stage);
+        snprintf(error, error_size, "Cannot extract ZIP; check unzip or tar");
+        return 0;
+    }
+    static const char *platforms[] = { "linux", "windows", "browser" };
+    if (gcl_export_template_validate(stage, platforms[target],
+            target == 2 ? "wasm32" : "x86_64", error, (unsigned long)error_size) != 0) {
+        remove_template_stage(stage);
+        return 0;
+    }
+    const char *ready = stage;
+    if (rename(stage, destination) == 0) {
+        ready = destination;
+    } else if (template_valid(destination, target)) {
+        remove_template_stage(stage);
+        ready = destination;
+    }
+    if (snprintf(out, out_size, "%s", ready) >= (int)out_size) return 0;
     return 1;
 }
 
 static int discover_template_zip(Editor *ed, const char *folder) {
     char zip_path[4096];
     if (!find_template_zip(folder, ed->export_target, zip_path, sizeof(zip_path))) return 0;
+    char error[512] = "";
     if (!extract_template_zip(zip_path, ed->export_target,
-                              ed->export_template_dir, sizeof(ed->export_template_dir))) {
-        snprintf(ed->export_status, sizeof(ed->export_status),
-                 "Could not extract template ZIP (install unzip/tar)");
+                              ed->export_template_dir, sizeof(ed->export_template_dir),
+                              error, sizeof(error))) {
+        snprintf(ed->export_status, sizeof(ed->export_status), "%.490s", error);
         return 0;
     }
     if (zip_path != ed->export_template_zip[ed->export_target])
@@ -186,10 +281,11 @@ static int load_template_zip(Editor *ed, const char *zip_path) {
         if (ed) snprintf(ed->export_status, sizeof(ed->export_status), "Select a .zip template archive");
         return 0;
     }
+    char error[512] = "";
     if (!extract_template_zip(zip_path, ed->export_target,
-                              ed->export_template_dir, sizeof(ed->export_template_dir))) {
-        snprintf(ed->export_status, sizeof(ed->export_status),
-                 "ZIP does not contain a valid %s template", export_labels[ed->export_target]);
+                              ed->export_template_dir, sizeof(ed->export_template_dir),
+                              error, sizeof(error))) {
+        snprintf(ed->export_status, sizeof(ed->export_status), "%.490s", error);
         return 0;
     }
     if (zip_path != ed->export_template_zip[ed->export_target])

@@ -140,3 +140,79 @@ void gcl_diag_check_printf(const char *text, size_t text_len, size_t cursor,
              "printf: the format has %d placeholders, but %d arguments were provided",
              placeholders, args);
 }
+
+#include "gcl_lexer.h"
+#include "gcl_parser.h"
+#include "gcl_semantic.h"
+#include <stdlib.h>
+#include <string.h>
+
+/* Completion buffers are often incomplete. Validate only when parsing
+   succeeds, and suppress syntax errors on the line currently being edited.
+   Native directives can be blanked without changing source coordinates.
+   Other directives require preprocessing, so leave them to the CLI rather
+   than reporting diagnostics against unexpanded text. */
+void gcl_diag_check_semantic(const char *text, size_t len, size_t cursor,
+                             GclCompletionResult *out) {
+    static char *cached;
+    static size_t cached_len;
+    static int line, col, syntax;
+    static char message[192];
+    if (!text || !out || cursor > len || len > 1024 * 1024) return;
+    if (!cached || cached_len != len || memcmp(cached, text, len) != 0) {
+        free(cached);
+        cached = NULL;
+        line = col = syntax = 0;
+        message[0] = '\0';
+        cached = malloc(len + 1);
+        if (!cached) return;
+        memcpy(cached, text, len);
+        cached[len] = '\0';
+        cached_len = len;
+        char *source = malloc(len + 1);
+        if (!source) { free(cached); cached = NULL; return; }
+        memcpy(source, cached, len + 1);
+        for (size_t start = 0; start < len;) {
+            size_t end = start;
+            while (end < len && source[end] != '\n') ++end;
+            size_t pos = start;
+            while (pos < end && (source[pos] == ' ' || source[pos] == '\t')) ++pos;
+            if (pos < end && source[pos] == '#') {
+                if (end - pos < 7 || memcmp(source + pos, "#native", 7) != 0 ||
+                    (pos + 7 < end && source[pos + 7] != ' ' && source[pos + 7] != '\t')) {
+                    free(source);
+                    return;
+                }
+                memset(source + start, ' ', end - start);
+            }
+            start = end < len ? end + 1 : len;
+        }
+        GclDiagList diags;
+        gcl_diag_list_init(&diags, NULL);
+        GclTokenList *tokens = gcl_lex_diag(source, len, &diags);
+        GclProgram *program = tokens ? gcl_parse_diag(tokens, &diags) : NULL;
+        if (program) gcl_validate_program(program, &diags);
+        const GclDiag *d = gcl_diag_first_error(&diags);
+        if (d && d->span.line > 0 && d->message) {
+            char code[32];
+            gcl_diag_code_str(d->code, code, sizeof(code));
+            line = d->span.line;
+            col = d->span.col;
+            syntax = program == NULL;
+            snprintf(message, sizeof(message), "%s:%d:%d: %.140s [%s]",
+                     "GCL", line, col, d->message, code);
+        }
+        if (program) gcl_program_free(program);
+        if (tokens) gcl_token_free(tokens);
+        gcl_diag_list_free(&diags);
+        free(source);
+    }
+    if (!line || !message[0]) return;
+    if (syntax) {
+        int cursor_line = 1;
+        for (size_t i = 0; i < cursor; ++i) if (text[i] == '\n') ++cursor_line;
+        if (line >= cursor_line) return;
+    }
+    out->have_diagnostic = 1;
+    snprintf(out->diag_message, sizeof(out->diag_message), "%s", message);
+}
