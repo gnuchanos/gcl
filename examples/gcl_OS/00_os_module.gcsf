@@ -1,0 +1,142 @@
+#native <OS>
+#native <Stdio>
+
+#|
+
+# Dizindeki dosya ve klasörleri listeler.
+OS.ls();
+    path = ".",
+    all = false,              # Gizli dosyaları dahil et
+    recursive = false,        # Alt klasörleri de tara
+    details = false,          # Dosya boyutu, tarih, izin bilgileri
+    sort = "name",            # name, size, mtime, extension, none
+    reverse = false,          # Sıralamayı tersine çevir
+    followSymlinks = false    # Sembolik bağlantıları takip et
+
+# Programın işletim sistemi üzerindeki gerçek çalışma dizinini döndürür.
+OS.pwd();
+
+# OS.cd() ile belirlenen geçerli çalışma dizinini döndürür.
+OS.currentPath();
+
+# Programın geçerli çalışma dizinini değiştirir.
+OS.cd();
+    path = ".",               # Göreli yol, ~/ veya tam yol
+    followSymlinks = true
+
+# İşletim sistemi komutlarını çalıştırır.
+# Karmaşık komutları, pipe ve yönlendirmeleri destekler (shell=true).
+OS.system();
+    command,                  # Çalıştırılacak komut
+    cwd = ".",                # Otomatik currentPath kullanır, değiştirilebilir
+    env = null,               # Ortam değişkenleri
+    timeout = 0,              # Saniye, 0 = sınırsız
+    capture_output = false,   # Komutun çıktısını yakala
+    shell = true              # Sistem kabuğu üzerinden çalıştır
+
+# Tarih ve saat bilgisini istenilen formatta döndürür.
+OS.date();
+    format = "%Y-%m-%d %H:%M:%S",
+    timestamp = null,         # null = şu anki zaman
+    utc = false               # UTC veya yerel saat
+
+    # %Y = Dört basamaklı yıl (2026)
+    # %y = İki basamaklı yıl (26)
+    # %m = Ay (01-12)
+    # %d = Gün (01-31)
+    # %H = Saat (00-23)
+    # %M = Dakika (00-59)
+    # %S = Saniye (00-59)
+    # %A = Haftanın adı (Monday)
+    # %B = Ayın adı (December)
+    # %s = Unix zaman damgası
+    # %z = UTC saat farkı (+0300)
+
+# Belirtilen dosya veya klasörün var olup olmadığını kontrol eder.
+# true veya false döndürür.
+OS.exists();
+    path
+
+# Belirtilen yolun normal bir dosya olup olmadığını kontrol eder.
+OS.isFile();
+    path
+
+# Belirtilen yolun klasör olup olmadığını kontrol eder.
+OS.isDir();
+    path
+
+# Yeni bir klasör oluşturur.
+OS.mkdir();
+    path,
+    recursive = false         # Eksik üst klasörleri de oluştur
+
+# Dosya veya klasör siler.
+OS.remove();
+    path,
+    recursive = false         # Klasörü içeriğiyle birlikte sil
+
+# Dosya veya klasörün adını değiştirir.
+OS.rename();
+    source,                   # Mevcut dosya/klasör yolu
+    destination               # Yeni ad veya yol
+
+# Dosya veya klasörü başka bir konuma kopyalar.
+OS.copy();
+    source,                   # Kaynak
+    destination,              # Hedef
+    recursive = false         # Klasör içeriğini de kopyala
+
+# Dosya veya klasörü başka bir konuma taşır.
+OS.move();
+    source,                   # Kaynak
+    destination               # Hedef
+
+# Dosya veya klasör hakkında ayrıntılı bilgi döndürür.
+# Boyut, tür, oluşturulma/değiştirilme zamanı ve izinler.
+OS.stat();
+    path
+
+# İşletim sistemindeki ortam değişkeninin değerini döndürür.
+# Örnek: PATH, HOME, USER
+OS.getenv();
+    name,                     # Ortam değişkeninin adı
+    default = null            # Bulunamazsa döndürülecek değer
+
+# Ortam değişkeni oluşturur veya mevcut değerini değiştirir.
+# Değişiklik mevcut programı ve sonradan başlatılan alt süreçleri etkiler.
+OS.setenv();
+    name,                     # Ortam değişkeninin adı
+    value                     # Yeni değer
+
+# Çalışılan işletim sistemi platformunu döndürür.
+# Örnek: linux, windows, macos
+OS.platform();
+
+# İşlemci mimarisini döndürür.
+# Örnek: x86_64, arm64, x86
+OS.arch();
+
+# Bilgisayarın ağ üzerindeki cihaz adını döndürür.
+OS.hostname();
+
+# İşletim sisteminin algıladığı mantıksal işlemci sayısını döndürür.
+OS.cpuCount();
+
+# Programın çalışmasını belirtilen süre boyunca duraklatır.
+OS.sleep();
+    seconds                   # Bekleme süresi, saniye
+
+# Programı belirtilen çıkış koduyla sonlandırır.
+# 0 = başarılı, 0 dışındaki değerler = hata veya özel durum
+OS.exit();
+    code = 0
+
+#|
+
+
+int main(int argc, char *argv[]) {
+
+    Stdio.printf("{} - {} \n", argv[0], argv[1]);
+
+    return 0;
+}

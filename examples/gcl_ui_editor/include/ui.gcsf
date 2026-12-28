@@ -1,0 +1,20 @@
+// GCL_UI_LAYOUT_V1
+#pragma once
+#native <Raygui>
+
+// element 0 120 100 400 250 -1 4d656e7550616e656c 4d61696e206d656e75
+// element 1 155 155 250 30 0 5469746c65 47434c20554920456469746f72
+// element 2 155 230 150 36 0 45786974 45786974
+
+int ui_ui_start() {
+    int action = 0;
+    Raygui.GuiPanel(120, 100, 400, 250, "Main menu");
+    Raygui.GuiLabel(155, 155, 250, 30, "GCL UI Editor");
+    if (Raygui.GuiButton(155, 230, 150, 36, "Exit")) {
+        action = 3;
+    }
+    return action;
+}
+
+void ui_ui_end() {
+}

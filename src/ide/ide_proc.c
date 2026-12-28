@@ -140,7 +140,7 @@ static int append_windows_argument(char *output, size_t capacity,
         append_command_char(output, capacity, length, '"');
 }
 
-static int build_windows_command_line(const char *const argv[],
+int gcl_ide_windows_command_line(const char *const argv[],
                                      char *output, size_t capacity) {
     size_t i;
     size_t length = 0;
@@ -236,7 +236,7 @@ static void gcl_ide_proc_start_internal(Editor *ed, const char *cmd,
 
     char cmdline[8192];
     if (argv) {
-        if (!build_windows_command_line(argv, cmdline, sizeof(cmdline))) {
+        if (!gcl_ide_windows_command_line(argv, cmdline, sizeof(cmdline))) {
             free(p);
             proc_start_failed(ed, logf, "process command line is too long");
             return;

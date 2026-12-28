@@ -198,6 +198,11 @@ if(GCL_GRAPHICS)
     elseif(MINGW)
         target_link_options(Raylib PRIVATE "-Wl,--export-all-symbols")
     endif()
+    if(NOT EMSCRIPTEN)
+        target_sources(gcl PRIVATE src/Modules/gcl_ui_editor.c src/Modules/gcl_ui_layout.c)
+        target_compile_definitions(gcl PRIVATE GCL_UI_EDITOR=1)
+        target_link_libraries(gcl PRIVATE gcl_raylib_core ${GCL_GRAPHICS_LIBS})
+    endif()
     gcl_module(Raygui src/Modules/gcl_raygui.c)
     target_compile_definitions(Raygui PRIVATE RAYGUI_IMPLEMENTATION)
     target_link_libraries(Raygui PRIVATE Raylib ${GCL_GRAPHICS_LIBS})
@@ -253,12 +258,14 @@ if(GCL_GRAPHICS)
         src/ide/ide_editor.c
         src/ide/ide_clipboard.c
         src/ide/ide_widgets.c
+        src/ide/ide_clip.c
         src/ide/ide_project.c
         src/ide/ide_export.c
         src/ide/ide_menu.c
         src/ide/ide_main.c
         src/ide/ide_new_project.c
         src/ide/ide_proc.c
+        src/ide/ide_ui_editor.c
         src/ide/ide_native_dialog.c
         src/ide/ide_settings.c
         src/ide/gcl_settings_panel.c
@@ -286,7 +293,6 @@ if(GCL_GRAPHICS)
         src/gcl_icon.c
             "${CMAKE_BINARY_DIR}/font_data.c" "${CMAKE_BINARY_DIR}/icon_data.c")
         set_target_properties(ide PROPERTIES PREFIX "" LIBRARY_OUTPUT_DIRECTORY "${CMAKE_BINARY_DIR}/bin/Programs" RUNTIME_OUTPUT_DIRECTORY "${CMAKE_BINARY_DIR}/bin/Programs")
-        target_compile_definitions(ide PRIVATE RAYGUI_IMPLEMENTATION)
         target_link_libraries(ide PRIVATE gcl_raylib_core ${GCL_GRAPHICS_LIBS})
         file(MAKE_DIRECTORY "${CMAKE_BINARY_DIR}/bin/assets/docs")
         foreach(asset bg.png logo.png)
@@ -298,6 +304,11 @@ if(GCL_GRAPHICS)
     endif()
 endif()
 if(BUILD_TESTING)
+    add_executable(test_ui_layout src/tests/test_ui_layout.c src/Modules/gcl_ui_layout.c)
+    add_test(NAME ui_editor_regressions COMMAND "${CMAKE_COMMAND}"
+        "-DGENERATOR=$<TARGET_FILE:test_ui_layout>" "-DGCL=$<TARGET_FILE:gcl>"
+        "-DGRAPHICS=${GCL_GRAPHICS}" "-DTEST_DIR=${CMAKE_BINARY_DIR}/ui-editor-test"
+        -P "${CMAKE_CURRENT_SOURCE_DIR}/src/tests/ui_editor.cmake")
     set(GCL_TEST_WORK "${CMAKE_BINARY_DIR}/test-work")
     file(MAKE_DIRECTORY "${GCL_TEST_WORK}/src/tests")
     add_executable(test_parser src/tests/test_parser.c src/SharedPipeline/gcl_lexer.c src/SharedPipeline/gcl_parser.c src/SharedPipeline/gcl_error.c src/SharedPipeline/gcl_diag.c src/SharedPipeline/gcl_source.c)
@@ -340,6 +351,13 @@ if(BUILD_TESTING)
         set(GCL_SKIP_FLOAT128_TEST FALSE)
     endif()
     add_test(NAME precision_regressions COMMAND "${CMAKE_COMMAND}" "-DGCL=$<TARGET_FILE:gcl>" "-DTEST_DIR=${CMAKE_BINARY_DIR}/precision" "-DSKIP_FLOAT128=${GCL_SKIP_FLOAT128_TEST}" -P "${CMAKE_CURRENT_SOURCE_DIR}/src/tests/precision.cmake")
+    if(GCL_GRAPHICS AND NOT EMSCRIPTEN)
+        add_executable(test_ide_clip src/tests/test_ide_clip.c src/ide/ide_clip.c)
+        if(UNIX)
+            target_link_libraries(test_ide_clip PRIVATE m)
+        endif()
+        add_test(NAME ide_clip_layout COMMAND test_ide_clip)
+    endif()
     if(GCL_GRAPHICS)
         add_executable(test_ide_proc src/tests/test_ide_proc.c src/ide/ide_proc.c)
         if(UNIX)

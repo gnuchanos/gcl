@@ -37,6 +37,10 @@
    Windows: CreateProcess + pipe; POSIX: fork/exec + pipe. */
 typedef struct Editor Editor;
 typedef struct GclIdeProcess GclIdeProcess;
+typedef struct GclIdeUiProcess GclIdeUiProcess;
+void gcl_ide_ui_editor_open(Editor *ed);
+void gcl_ide_ui_editor_poll(Editor *ed);
+void gcl_ide_ui_editor_detach(Editor *ed);
 void gcl_ide_proc_start(Editor *ed, const char *cmd, const char *label, FILE *logf);
 void gcl_ide_proc_start_argv(Editor *ed, const char *const argv[],
                              const char *label, FILE *logf);
@@ -127,6 +131,7 @@ typedef enum {
     MACT_RUN_PROJECT,
     MACT_BUILD_PROJECT,
     MACT_STOP_PROCESS,
+    MACT_UI_EDITOR,
     MACT_HELP
 } MenuAction;
 
@@ -363,6 +368,7 @@ typedef struct Editor {
 
     /* Asenkron dış süreç (Run) — IDE kilitlenmesin diye popen senkron kullanılmaz */
     GclIdeProcess *run_proc;
+    GclIdeUiProcess *ui_editor_proc;
 
     /* Build thread — IDE build'i KENDİ İÇİNDE arka planda yapıyor (GUI kilitlenmez).
        Build fonksiyonu thread'de gcb_build_project_runtime + exe kopyalama yapar;
@@ -481,6 +487,18 @@ void editor_select_all(Editor *ed);
 
 /* typing */
 void editor_process_typing(Editor *ed, int ctrl, int shift);
+
+/* Nested viewport clipping and shared responsive widgets. */
+void ui_clip_begin(int x, int y, int width, int height);
+void ui_clip_end(void);
+int ui_clip_contains(Vector2 p);
+#define BeginScissorMode ui_clip_begin
+#define EndScissorMode ui_clip_end
+Color ui_contrast_text(Color background, Color preferred);
+void ui_text_fit(const char *text, Rectangle bounds, int font_sz, Color color);
+int ui_text_wrap(const char *text, Rectangle bounds, int font_sz, Color color);
+int ui_state_button(Rectangle r, const char *label, int selected, int enabled,
+                    const GclIdeTheme *t, int font_sz);
 
 /* widgets */
 void textbox_process(char *buf, size_t bufsz, size_t *caret, size_t *sel);

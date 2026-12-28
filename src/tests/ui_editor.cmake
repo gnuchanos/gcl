@@ -1,0 +1,13 @@
+file(MAKE_DIRECTORY "${TEST_DIR}")
+execute_process(COMMAND "${GENERATOR}" "${TEST_DIR}" RESULT_VARIABLE result)
+if(NOT result EQUAL 0)
+    message(FATAL_ERROR "UI layout save/load failed")
+endif()
+if(GRAPHICS)
+    file(WRITE "${TEST_DIR}/main.gcsf" "#native <main_menu>\nint main() {\n    main_menu.ui.end();\n    return 0;\n}\n")
+    execute_process(COMMAND "${GCL}" -run "${TEST_DIR}/main.gcsf"
+        RESULT_VARIABLE result OUTPUT_VARIABLE output ERROR_VARIABLE error)
+    if(NOT result EQUAL 0)
+        message(FATAL_ERROR "Generated UI module failed: ${output}\n${error}")
+    endif()
+endif()

@@ -50,7 +50,8 @@ static void complete_draw_detail(const LspSymbol *s, int px, int py, int pw,
     int cw = MeasureText("M", efont);
     if (cw < 1) cw = 1;
     int max_chars = (pw - 16) / cw;
-    if (max_chars < 10) max_chars = 10;
+    if (max_chars < 1) max_chars = 1;
+    if (max_chars > 255) max_chars = 255;
 
     char lines[8][256];
     size_t line_offsets[8];
@@ -104,7 +105,7 @@ static void complete_draw_detail(const LspSymbol *s, int px, int py, int pw,
         y += line_h;
     }
     if (s->detail && s->detail[0]) {
-        DrawText(s->detail, px + 8, y, efont, t->gutter);
+        ui_text_fit(s->detail, (Rectangle){px + 8, y, pw - 16, line_h}, efont, t->gutter);
     }
     if (out_h) *out_h = h;
 }
@@ -157,7 +158,7 @@ static int complete_draw_signature_help(Editor *ed, int px, int py, int max_w,
     int box_w = tw + 16;
     int box_h = efont + 10;
     if (box_w > max_w) box_w = max_w;
-    if (box_w < 80) box_w = 80;
+    if (box_w < 1) return 0;
 
     DrawRectangle(px, py, box_w, box_h, t->popup_bg);
     DrawRectangleLinesEx((Rectangle){ (float)px, (float)py, (float)box_w, (float)box_h },
@@ -181,10 +182,12 @@ static int complete_draw_signature_help(Editor *ed, int px, int py, int max_w,
     memcpy(seg_c, full + gs, n_c); seg_c[n_c] = '\0';
     memcpy(seg_d, full + ge, n_d); seg_d[n_d] = '\0';
 
+    BeginScissorMode(px + 4, py + 1, box_w - 8, box_h - 2);
     if (seg_a[0]) { DrawText(seg_a, x, ty, efont, t->accent); x += MeasureText(seg_a, efont); }
     if (seg_b[0]) { DrawText(seg_b, x, ty, efont, t->text);   x += MeasureText(seg_b, efont); }
     if (seg_c[0]) { DrawText(seg_c, x, ty, efont, t->accent); x += MeasureText(seg_c, efont); }
     if (seg_d[0]) { DrawText(seg_d, x, ty, efont, t->text); }
+    EndScissorMode();
     return box_h;
 }
 
@@ -199,12 +202,13 @@ static int complete_draw_diagnostic(Editor *ed, int px, int py, int max_w,
     int box_w = tw + 24;
     int box_h = efont + 10;
     if (box_w > max_w) box_w = max_w;
-    if (box_w < 80) box_w = 80;
+    if (box_w < 1) return 0;
 
     DrawRectangle(px, py, box_w, box_h, t->popup_bg);
     DrawRectangleLinesEx((Rectangle){ (float)px, (float)py, (float)box_w, (float)box_h },
                          1.0f, t->error);
-    DrawText(ed->completion_diag, px + 8, py + 5, efont, t->error);
+    ui_text_fit(ed->completion_diag, (Rectangle){px + 8, py, box_w - 16, box_h},
+                efont, t->error);
     return box_h;
 }
 
@@ -218,11 +222,11 @@ void ide_complete_ui_draw(Editor *ed, Rectangle editor_rect, int efont,
     if (!b) return;
 
     int max_w = (int)editor_rect.width - GUTTER_W - 8;
-    if (max_w < 120) max_w = 120;
+    if (max_w < 32 || editor_rect.height < efont + 16) return;
 
     size_t cur_line = gcl_ide_buffer_line_of_cursor(b);
     int row_line_y = (int)editor_rect.y + 4 +
-                     (int)(cur_line - b->scroll_y) * LINE_H;
+                     ((int)cur_line - (int)b->scroll_y) * LINE_H;
 
     int anchor_x = (int)editor_rect.x + GUTTER_W;
     /* Imza seridi/tani, popup YOKSA imleç satirinin hemen altina cizilir. */
@@ -239,6 +243,9 @@ void ide_complete_ui_draw(Editor *ed, Rectangle editor_rect, int efont,
         int max_rows = 196 / row_height;
         if (max_rows < 1) max_rows = 1;
         if (max_rows > 10) max_rows = 10;
+        int available_rows = ((int)editor_rect.height - 16) / row_height;
+        if (max_rows > available_rows) max_rows = available_rows;
+        if (max_rows < 1) return;
 
         if (ed->completion_no_match) {
             pw = MeasureText(ed->completion_message, efont) + 24;
@@ -255,6 +262,8 @@ void ide_complete_ui_draw(Editor *ed, Rectangle editor_rect, int efont,
                 ? ed->completion_count : max_rows;
             ph = visible_rows * row_height + 4;
         }
+
+        if (pw > max_w) pw = max_w;
 
         /* Secili ogenin imza/detay paneli popup'in altina eklenir — tasma
            duzeltmesi cizimden ONCE yapilsin diye yuksekligi simdiden ekle. */
@@ -277,6 +286,10 @@ void ide_complete_ui_draw(Editor *ed, Rectangle editor_rect, int efont,
             if (s->detail && s->detail[0]) detail_h += efont + 2;
         }
 
+        if (detail_h + ph > (int)editor_rect.height - 8) {
+            have_detail = 0;
+            detail_h = 0;
+        }
         int total_h = ph + detail_h;
 
         /* X: editor alaninda kal */
@@ -293,7 +306,8 @@ void ide_complete_ui_draw(Editor *ed, Rectangle editor_rect, int efont,
         DrawRectangleLines((float)px, (float)py, (float)pw, (float)ph, t->accent);
 
         if (ed->completion_no_match) {
-            DrawText(ed->completion_message, px + 8, py + 4, efont, t->error);
+            ui_text_fit(ed->completion_message, (Rectangle){px + 8, py, pw - 16, ph},
+                        efont, t->error);
         } else {
             int start = 0;
             if (ed->completion_selected >= max_rows)
@@ -311,7 +325,8 @@ void ide_complete_ui_draw(Editor *ed, Rectangle editor_rect, int efont,
 
                 const char *lb = ed->completions[i].name ? ed->completions[i].name : "";
                 const char *dt = ed->completions[i].detail ? ed->completions[i].detail : "";
-                DrawText(lb, px + 22, y + (row_height - efont) / 2, efont, sel ? WHITE : t->text);
+                ui_text_fit(lb, (Rectangle){px + 22, y, pw - 30, row_height}, efont,
+                    sel ? ui_contrast_text(t->selection, t->text) : t->text);
                 if (dt[0]) {
                     int dw = MeasureText(dt, efont);
                     if (px + 22 + MeasureText(lb, efont) + 8 < px + pw - dw - 8)
@@ -324,7 +339,7 @@ void ide_complete_ui_draw(Editor *ed, Rectangle editor_rect, int efont,
         if (have_detail) {
             int drawn_h = 0;
             complete_draw_detail(&ed->completions[ed->completion_selected],
-                                 px, py + ph, (pw > 320 ? pw : 320), efont, t, &drawn_h);
+                                 px, py + ph, pw, efont, t, &drawn_h);
             used_detail_h = drawn_h;
         }
 
@@ -333,7 +348,11 @@ void ide_complete_ui_draw(Editor *ed, Rectangle editor_rect, int efont,
     }
 
     /* Imza seridi ve tani (varsa) DAIMA tamamlamanin HEMEN ALTINDA. */
-    anchor_y += complete_draw_signature_help(ed, anchor_x, anchor_y, max_w, efont, t);
-    if (ed->completion_have_sig && ed->completion_sig_label[0]) anchor_y += 2;
-    complete_draw_diagnostic(ed, anchor_x, anchor_y, max_w, efont, t);
+    int bottom = (int)(editor_rect.y + editor_rect.height) - 4;
+    if (anchor_y + efont + 10 <= bottom) {
+        anchor_y += complete_draw_signature_help(ed, anchor_x, anchor_y, max_w, efont, t);
+        if (ed->completion_have_sig && ed->completion_sig_label[0]) anchor_y += 2;
+    }
+    if (anchor_y + efont + 10 <= bottom)
+        complete_draw_diagnostic(ed, anchor_x, anchor_y, max_w, efont, t);
 }

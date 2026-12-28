@@ -456,54 +456,40 @@ static void export_build_target(Editor *ed, int target) {
     ed->output_visible = 1;
 }
 
-void ide_export_draw(Editor *ed, int w, int h, int font_sz, const GclIdeTheme *t) {
+void ide_export_draw(Editor *ed, int w, int h, int fs, const GclIdeTheme *t) {
     if (!ed || !ed->export_dialog_open) return;
-    const int pw = w < 720 ? w - 24 : 720;
-    const int ph = 330;
-    const int x = (w - pw) / 2;
-    const int y = (h - ph) / 2;
-    const int gap = 8;
-    const int content_x = x + 18;
-    const int content_w = pw - 36;
-    const int row_h = font_sz + 18;
-    const int button_h = font_sz + 12;
+    int pw = (int)fminf(780, w - 24);
+    int pad = 18, gap = 8, bh = fs + 14, header = 2 * (fs + 6) + 24;
+    int row_h = bh + 10, status_h = fs + 12, footer = bh + 24;
+    int ph = header + 3 * row_h + status_h + footer + 12;
+    if (pw < 200 || ph > h - 24) return;
+    int x = (w - pw) / 2, y = (h - ph) / 2;
+    int cx = x + pad, cw = pw - 2 * pad;
     int platform_w = 0;
-    for (int i = 0; i < 3; ++i) {
-        int measured = MeasureText(export_labels[i], font_sz) + 12;
-        if (measured > platform_w) platform_w = measured;
-    }
-    int select_w = MeasureText("Select ZIP", font_sz) + 24;
-    int export_w = MeasureText("Export", font_sz) + 24;
-    int path_w = content_w - platform_w - select_w - export_w - gap * 3;
-    if (path_w < 40) path_w = 40;
+    for (int i = 0; i < 3; i++)
+        platform_w = (int)fmaxf(platform_w, MeasureText(export_labels[i], fs) + 8);
+    int select_w = MeasureText("Select ZIP", fs) + 24;
+    int export_w = MeasureText("Export", fs) + 24;
+    int path_w = cw - platform_w - select_w - export_w - 3 * gap;
+    if (path_w < 32) return;
 
-    DrawRectangle(0, 0, w, h, (Color){ 0, 0, 0, 190 });
-    DrawRectangleRec((Rectangle){ (float)x, (float)y, (float)pw, (float)ph }, t->popup_bg);
-    DrawRectangleLinesEx((Rectangle){ (float)x, (float)y, (float)pw, (float)ph }, 2.0f, t->accent);
-    DrawText("Export Project", content_x, y + 14, font_sz, t->accent);
-    DrawText("Choose a separate template ZIP for each target", content_x, y + 48, font_sz, t->text);
-
-    for (int i = 0; i < 3; ++i) {
-        int row_y = y + 82 + i * row_h;
-        int path_x = content_x + platform_w + gap;
-        int select_x = path_x + path_w + gap;
-        int export_x = select_x + select_w + gap;
-        Rectangle path_box = { (float)path_x, (float)row_y, (float)path_w, (float)button_h };
-        Rectangle select_button = { (float)select_x, (float)row_y, (float)select_w, (float)button_h };
-        Rectangle export_button = { (float)export_x, (float)row_y, (float)export_w, (float)button_h };
-
-        DrawText(export_labels[i], content_x, row_y + (button_h - font_sz) / 2,
-                 font_sz, i == ed->export_target ? t->accent : t->text);
+    DrawRectangle(0, 0, w, h, (Color){0, 0, 0, 190});
+    draw_panel_frame((Rectangle){x, y, pw, ph}, "Export Project", t, fs);
+    ui_text_fit("Select a ZIP for each platform.",
+        (Rectangle){cx, y + fs + 26, cw, fs + 8}, fs, t->text);
+    for (int i = 0; i < 3; i++) {
+        int ry = y + header + i * row_h;
+        int px = cx + platform_w + gap, sx = px + path_w + gap;
+        int ex = sx + select_w + gap;
+        ui_text_fit(export_labels[i], (Rectangle){cx, ry, platform_w, bh}, fs,
+                    i == ed->export_target ? t->accent : t->text);
+        Rectangle path_box = {px, ry, path_w, bh};
         DrawRectangleRec(path_box, t->panel_bg);
-        DrawRectangleLinesEx(path_box, 1.0f, t->gutter);
+        DrawRectangleLinesEx(path_box, 1, t->gutter);
         const char *zip = ed->export_template_zip[i];
-        const char *shown = zip[0] ? export_zip_name(zip) : "No ZIP selected";
-        BeginScissorMode(path_x + 6, row_y + 1, path_w - 12, button_h - 2);
-        DrawText(shown, path_x + 6, row_y + (button_h - font_sz) / 2,
-                 font_sz, zip[0] ? t->text : t->gutter);
-        EndScissorMode();
-
-        if (ui_button(select_button, "Select ZIP", t, font_sz)) {
+        ui_text_fit(zip[0] ? export_zip_name(zip) : "No ZIP selected",
+            (Rectangle){px + 6, ry, path_w - 12, bh}, fs, zip[0] ? t->text : t->gutter);
+        if (ui_button((Rectangle){sx, ry, select_w, bh}, "Select ZIP", t, fs)) {
             ed->export_target = i;
             ed->active_textbox = -1;
             char initial_dir[4096] = "";
@@ -512,29 +498,21 @@ void ide_export_draw(Editor *ed, int w, int h, int font_sz, const GclIdeTheme *t
                 char *slash = strrchr(initial_dir, '/');
                 char *backslash = strrchr(initial_dir, '\\');
                 if (!slash || (backslash && backslash > slash)) slash = backslash;
-                if (slash) *slash = '\0';
+                if (slash) *slash = 0;
             }
             char *chosen = gcl_ide_native_dialog_zip(initial_dir[0] ? initial_dir : NULL);
             if (chosen && chosen[0]) (void)load_template_zip(ed, chosen);
             free(chosen);
         }
-        if (ui_button(export_button, "Export", t, font_sz)) {
+        if (ui_button((Rectangle){ex, ry, export_w, bh}, "Export", t, fs))
             export_build_target(ed, i);
-        }
     }
-
-    int close_w = MeasureText("Close", font_sz) + 24;
-    BeginScissorMode(content_x, y + ph - button_h - 48, content_w, font_sz + 4);
-    DrawText(ed->export_status, content_x, y + ph - button_h - 48,
-             font_sz, ed->export_template_dir[0] ? t->accent : t->error);
-    EndScissorMode();
-    Rectangle close_button = { (float)(x + pw - 18 - close_w),
-        (float)(y + ph - button_h - 16), (float)close_w, (float)button_h };
-    if (ui_button(close_button, "Close", t, font_sz)) {
-        ed->export_dialog_open = 0;
-        ed->active_textbox = -1;
-    }
-    if (IsKeyPressed(KEY_ESCAPE)) {
+    int sy = y + header + 3 * row_h;
+    ui_text_fit(ed->export_status, (Rectangle){cx, sy, cw, status_h}, fs,
+                ed->export_template_dir[0] ? t->accent : t->error);
+    int close_w = MeasureText("Close", fs) + 24;
+    if (ui_button((Rectangle){x + pw - pad - close_w, y + ph - pad - bh, close_w, bh},
+                  "Close", t, fs) || IsKeyPressed(KEY_ESCAPE)) {
         ed->export_dialog_open = 0;
         ed->active_textbox = -1;
     }

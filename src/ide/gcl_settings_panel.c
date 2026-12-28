@@ -1,6 +1,5 @@
 #include "gcl_ide_internal.h"
 #include "gcl_settings_panel.h"
-#include "raygui.h"
 #include <stdio.h>
 
 /* ---------------------------------------------
@@ -14,67 +13,31 @@ static int g_theme_dd_open = 0;
 static float g_content_scroll = 0.0f;
 static int g_content_scroll_dragging = 0;
 
-static unsigned int rgc(Color c) { return ColorToInt(c); }
-
-static void sync_raygui_style(const GclIdeTheme *t, int font_sz) {
-    GuiSetFont(g_font);
-    GuiSetStyle(DEFAULT, TEXT_SIZE, font_sz);
-    GuiSetStyle(DEFAULT, TEXT_COLOR_NORMAL,    rgc(t->text));
-    GuiSetStyle(DEFAULT, TEXT_COLOR_FOCUSED,   rgc(t->accent));
-    GuiSetStyle(DEFAULT, TEXT_COLOR_PRESSED,   rgc(t->accent));
-    GuiSetStyle(DEFAULT, TEXT_COLOR_DISABLED,  rgc(t->gutter));
-    GuiSetStyle(DEFAULT, BACKGROUND_COLOR,     rgc(t->panel_bg));
-    GuiSetStyle(DEFAULT, BORDER_COLOR_NORMAL,  rgc(t->accent));
-    GuiSetStyle(DEFAULT, BORDER_COLOR_FOCUSED, rgc(t->accent));
-    GuiSetStyle(DEFAULT, BORDER_COLOR_PRESSED, rgc(t->accent));
-    GuiSetStyle(DEFAULT, BASE_COLOR_NORMAL,    rgc(t->popup_bg));
-    GuiSetStyle(DEFAULT, BASE_COLOR_FOCUSED,   rgc(t->selection));
-    GuiSetStyle(DEFAULT, BASE_COLOR_PRESSED,   rgc(t->selection));
-    GuiSetStyle(SLIDER, BASE_COLOR_NORMAL,     rgc(t->popup_bg));
-    GuiSetStyle(SLIDER, BASE_COLOR_FOCUSED,    rgc(t->selection));
-    GuiSetStyle(SLIDER, BASE_COLOR_PRESSED,    rgc(t->selection));
-    GuiSetStyle(SLIDER, BORDER_COLOR_NORMAL,   rgc(t->accent));
-    GuiSetStyle(SLIDER, BORDER_COLOR_FOCUSED,  rgc(t->accent));
-    GuiSetStyle(SLIDER, BORDER_COLOR_PRESSED,  rgc(t->accent));
-    GuiSetStyle(CHECKBOX, BASE_COLOR_NORMAL,   rgc(t->popup_bg));
-    GuiSetStyle(CHECKBOX, BASE_COLOR_FOCUSED,  rgc(t->selection));
-    GuiSetStyle(CHECKBOX, BASE_COLOR_PRESSED,  rgc(t->selection));
-    GuiSetStyle(CHECKBOX, BORDER_COLOR_NORMAL, rgc(t->gutter));
-    GuiSetStyle(CHECKBOX, BORDER_COLOR_FOCUSED,rgc(t->accent));
-    GuiSetStyle(BUTTON,  BASE_COLOR_NORMAL,    rgc(t->popup_bg));
-    GuiSetStyle(BUTTON,  BASE_COLOR_FOCUSED,   rgc(t->selection));
-    GuiSetStyle(BUTTON,  BASE_COLOR_PRESSED,   rgc(t->selection));
-    GuiSetStyle(BUTTON,  BORDER_COLOR_NORMAL,  rgc(t->accent));
-    GuiSetStyle(BUTTON,  BORDER_COLOR_FOCUSED, rgc(t->accent));
-    GuiSetStyle(BUTTON,  BORDER_COLOR_PRESSED, rgc(t->accent));
-    GuiSetStyle(BUTTON,  TEXT_ALIGNMENT,       TEXT_ALIGN_CENTER);
+static void check_row(int x, int y, int w, const char *label, int *val,
+                      const GclIdeTheme *t, int fs) {
+    if (ui_checkbox((Rectangle){x, y, w, fs + 14}, label, *val, t, fs))
+        *val = !*val;
 }
-
-/* raygui kontrolü çizer; etiket/değer bizim kesin koordinatlarımızla.
-   Sabit piksel aralıklar — öğeler birbirine girmez. */
-
-static void check_row(int x, int y, const char *label, int *val,
-                      const GclIdeTheme *t, int font_sz) {
-    bool bv = *val != 0;
-    GuiCheckBox((Rectangle){ (float)x, (float)(y + 2), 18, 18 }, "", &bv);
-    *val = bv ? 1 : 0;
-    DrawText(label, x + 26, y + 2, font_sz, *val ? t->accent : t->text);
-}
-
-/* label üstte, track altta — 46px blok */
 static void slider_row(int x, int y, int w, const char *label, int *val,
-                       int min, int max, const GclIdeTheme *t, int font_sz) {
-    DrawText(label, x, y + 2, font_sz, t->text);
+                       int min, int max, const GclIdeTheme *t, int fs) {
     char num[16];
     snprintf(num, sizeof(num), "%d", *val);
-    int nw = MeasureText(num, font_sz);
-    DrawText(num, x + w - nw, y + 2, font_sz, t->accent);
-
-    float fv = (float)*val;
-    GuiSlider((Rectangle){ (float)x, (float)(y + font_sz + 6), (float)w, 18 }, "", "", &fv, (float)min, (float)max);
-    *val = (int)(fv + 0.5f);
-    if (*val < min) *val = min;
-    if (*val > max) *val = max;
+    int nw = MeasureText(num, fs) + 8;
+    ui_text_fit(label, (Rectangle){x, y, w - nw, fs + 4}, fs, t->text);
+    ui_text_fit(num, (Rectangle){x + w - nw, y, nw, fs + 4}, fs, t->accent);
+    Rectangle track = {x, y + fs + 8, w, 16};
+    DrawRectangleRec(track, t->popup_bg);
+    DrawRectangleLinesEx(track, 1, t->gutter);
+    float ratio = (float)(*val - min) / (float)(max - min);
+    ratio = fminf(1, fmaxf(0, ratio));
+    DrawRectangle((int)track.x + 2, (int)track.y + 5,
+                  (int)((track.width - 4) * ratio), 6, t->accent);
+    if (ui_clip_contains(GetMousePosition()) && CheckCollisionPointRec(GetMousePosition(), track) &&
+        IsMouseButtonDown(MOUSE_BUTTON_LEFT) && w > 4) {
+        float pos = (GetMousePosition().x - x - 2) / (w - 4);
+        pos = fminf(1, fmaxf(0, pos));
+        *val = min + (int)roundf(pos * (max - min));
+    }
 }
 
 /* ---------------------------------------------
@@ -149,169 +112,83 @@ int gcl_settings_panel_input(Editor *ed, int ctrl) {
     return 0;
 }
 
-void gcl_settings_panel_draw(Editor *ed, int w, int h, int font_sz, GclIdeTheme *t) {
+void gcl_settings_panel_draw(Editor *ed, int w, int h, int fs, GclIdeTheme *t) {
     if (!ed || !g_open) return;
-
-    DrawRectangle(0, 0, w, h, (Color){ 0, 0, 0, 180 });
-    sync_raygui_style(t, font_sz);
-
-    /* SABİT panel boyutu — hiçbir sekmede büyüyüp küçülmez */
-    int dw = 660;
-    int header_h = 46;
-    int footer_h = 52;
-    int dh = 560;
-    if (dh > h - 20) dh = h - 20;
-    if (dw > w - 20) dw = w - 20;
-
+    DrawRectangle(0, 0, w, h, (Color){0, 0, 0, 180});
+    int dw = (int)fminf(720, w - 24), dh = (int)fminf(580, h - 24);
+    int header = fs + 24, button_h = fs + 14, footer = button_h + 24;
+    if (dw < 200 || dh < header + footer + 30) return;
     int dx = (w - dw) / 2, dy = (h - dh) / 2;
-    if (dx < 0) dx = 0;
-    if (dy < 0) dy = 0;
-
-    draw_panel_frame((Rectangle){ (float)dx, (float)dy, (float)dw, (float)dh },
-                     "Settings", t, font_sz);
-
-    int content_top = dy + header_h;
-    int content_bottom = dy + dh - footer_h;
-    int content_h = content_bottom - content_top;
-
-    /* İçeriği paneline kırp — hiçbir yazı dışarı çıkamaz */
-    BeginScissorMode(dx + 6, content_top, dw - 12, content_h);
-
-    int leftw = 116;
-    int lx = dx + 14;
-    int rx = lx + leftw + 14;
-    int rw = dx + dw - 26 - rx;
-
-    /* ---- Sol sekmeler — HER ZAMAN aynı yerde, kaybolmaz ---- */
-    const char *tabs[] = { "Editor", "Effects", "Theme" };
-    int ty = content_top + 12;
+    draw_panel_frame((Rectangle){dx, dy, dw, dh}, "Settings", t, fs);
+    int top = dy + header, bottom = dy + dh - footer;
+    int pad = 14, gap = 12, leftw = (int)fmaxf(110, MeasureText("Effects", fs) + 24);
+    int lx = dx + pad, rx = lx + leftw + gap, rw = dx + dw - pad - rx - 10;
+    const char *tabs[] = {"Editor", "Effects", "Theme"};
     for (int i = 0; i < 3; i++) {
-        Rectangle tb = { (float)lx, (float)ty, (float)leftw, 36 };
-        bool sel = (i == g_tab);
-        DrawRectangleRec(tb, sel ? t->selection : t->panel_bg);
-        DrawRectangleLinesEx(tb, 1.0f, sel ? t->accent : t->gutter);
-        int tw = MeasureText(tabs[i], font_sz);
-        DrawText(tabs[i], (int)(tb.x + (tb.width - tw) / 2),
-                 (int)(tb.y + (tb.height - font_sz) / 2), font_sz, sel ? WHITE : t->text);
-        if (!sel && CheckCollisionPointRec(GetMousePosition(), tb) &&
-            IsMouseButtonPressed(MOUSE_BUTTON_LEFT)) {
+        if (ui_state_button((Rectangle){lx, top + 8 + i * (button_h + 6), leftw, button_h},
+                            tabs[i], g_tab == i, 1, t, fs)) {
             g_tab = i;
             g_theme_dd_open = 0;
-            g_content_scroll = 0.0f;
+            g_content_scroll = 0;
         }
-        ty += 44;
     }
-
-    /* ---- Sağ içerik ---- */
-    int cx = rx;
-    float content_size = g_tab == 0 ? 190.0f :
-        g_tab == 1 ? 420.0f : 40.0f +
-            (float)gcl_ide_theme_count()*30.0f;
-    float max_content_scroll = fmaxf(0.0f,
-        content_size - (float)(content_h - 20));
-    float wheel = GetMouseWheelMove();
-    Rectangle content_view = { (float)rx, (float)(content_top + 4),
-        (float)rw, (float)(content_h - 8) };
-    if (max_content_scroll <= 0.0f) g_content_scroll = 0.0f;
-    if (g_content_scroll > max_content_scroll)
-        g_content_scroll = max_content_scroll;
-    if (CheckCollisionPointRec(GetMousePosition(), content_view) && wheel != 0.0f)
-        g_content_scroll = fminf(max_content_scroll,
-            fmaxf(0.0f, g_content_scroll - wheel*32.0f));
-    int cy = content_top + 14 - (int)g_content_scroll;
-    int cw2 = rw - 8;
-
+    int row = fs + 14, slider = fs + 32, gap_y = 8;
+    float content_size = g_tab == 0 ? slider + 4 * (row + gap_y) :
+        g_tab == 1 ? 5 * (row + slider + 2 * gap_y) :
+        gcl_ide_theme_count() * (row + gap_y);
+    int viewport_h = bottom - top - 12;
+    float max_scroll = fmaxf(0, content_size + 12 - viewport_h);
+    g_content_scroll = fminf(max_scroll, fmaxf(0, g_content_scroll));
+    Rectangle viewport = {rx, top + 6, rw, viewport_h};
+    if (CheckCollisionPointRec(GetMousePosition(), viewport))
+        g_content_scroll = fminf(max_scroll, fmaxf(0, g_content_scroll - GetMouseWheelMove() * row));
+    int cy = top + 8 - (int)g_content_scroll;
+    BeginScissorMode(rx, top + 6, rw, viewport_h);
     if (g_tab == 0) {
-        /* Editor */
-        slider_row(cx, cy, cw2, "Font Size", &g_font_scratch, 12, 24, t, font_sz);
-        int y = cy + 54;
-        check_row(cx, y, "Syntax Highlight", &ed->settings.syntax_highlight, t, font_sz); y += 34;
-        check_row(cx, y, "Blink Cursor",     &ed->settings.blink_cursor,     t, font_sz); y += 34;
-        check_row(cx, y, "Typewriter Sound", &ed->settings.typewriter,       t, font_sz); y += 34;
-        check_row(cx, y, "Sound",            &ed->settings.sound,            t, font_sz); y += 34;
+        slider_row(rx, cy, rw, "Font Size", &g_font_scratch, 12, 24, t, fs);
+        cy += slider;
+        check_row(rx, cy, rw, "Syntax Highlight", &ed->settings.syntax_highlight, t, fs); cy += row + gap_y;
+        check_row(rx, cy, rw, "Blink Cursor", &ed->settings.blink_cursor, t, fs); cy += row + gap_y;
+        check_row(rx, cy, rw, "Typewriter Sound", &ed->settings.typewriter, t, fs); cy += row + gap_y;
+        check_row(rx, cy, rw, "Sound", &ed->settings.sound, t, fs);
     } else if (g_tab == 1) {
-        /* Effects — her biri 74px blok, ayrı ayrı */
-        int y = cy;
-        check_row(cx, y, "VHS",          &ed->settings.vhs,          t, font_sz);         y += 30;
-        slider_row(cx, y, cw2, "VHS Strength",      &ed->settings.vhs_strength, 0, 100, t, font_sz); y += 54;
-        check_row(cx, y, "CRT",          &ed->settings.crt,          t, font_sz);         y += 30;
-        slider_row(cx, y, cw2, "CRT Strength",      &ed->settings.crt_strength, 0, 100, t, font_sz); y += 54;
-        check_row(cx, y, "Screen Shake", &ed->settings.screen_shake, t, font_sz);         y += 30;
-        slider_row(cx, y, cw2, "Shake Strength",    &ed->settings.shake_strength, 0, 100, t, font_sz); y += 54;
-        check_row(cx, y, "Particles",    &ed->settings.particles,    t, font_sz);         y += 30;
-        slider_row(cx, y, cw2, "Particle Strength", &ed->settings.particle_strength, 0, 100, t, font_sz); y += 54;
-        check_row(cx, y, "Text Bloom",   &ed->settings.text_bloom,   t, font_sz);         y += 30;
-        slider_row(cx, y, cw2, "Bloom Strength",    &ed->settings.bloom_strength, 0, 100, t, font_sz); y += 54;
+        const char *names[] = {"VHS", "CRT", "Screen Shake", "Particles", "Text Bloom"};
+        const char *strength[] = {"VHS Strength", "CRT Strength", "Shake Strength", "Particle Strength", "Bloom Strength"};
+        int *checks[] = {&ed->settings.vhs, &ed->settings.crt, &ed->settings.screen_shake,
+                         &ed->settings.particles, &ed->settings.text_bloom};
+        int *values[] = {&ed->settings.vhs_strength, &ed->settings.crt_strength, &ed->settings.shake_strength,
+                         &ed->settings.particle_strength, &ed->settings.bloom_strength};
+        for (int i = 0; i < 5; i++) {
+            check_row(rx, cy, rw, names[i], checks[i], t, fs); cy += row + gap_y;
+            slider_row(rx, cy, rw, strength[i], values[i], 0, 100, t, fs); cy += slider + gap_y;
+        }
     } else {
-        /* Theme */
-        const GclIdeThemeEntry *entry = gcl_ide_theme_entry(g_theme_scratch);
-        const char *tname = entry ? entry->name : "?";
-        Rectangle btn = { (float)cx, (float)cy, (float)cw2, 30 };
-        if (GuiButton(btn, tname)) {
-            g_theme_dd_open = !g_theme_dd_open;
-        }
-        int y = cy + 40;
-
-        if (g_theme_dd_open) {
-            int n = gcl_ide_theme_count();
-            for (int i = 0; i < n; i++) {
-                const GclIdeThemeEntry *e = gcl_ide_theme_entry(i);
-                if (!e) continue;
-                Rectangle it = { (float)cx, (float)y, (float)cw2, 26 };
-                bool hover = CheckCollisionPointRec(GetMousePosition(), it);
-                if (i == g_theme_scratch) DrawRectangleRec(it, t->selection);
-                else if (hover) DrawRectangleRec(it, t->popup_bg);
-                DrawText(e->name, (int)(it.x + 8), (int)(it.y + 4), font_sz,
-                         (i == g_theme_scratch) ? WHITE : t->text);
-                if (hover && IsMouseButtonPressed(MOUSE_BUTTON_LEFT)) {
-                    g_theme_scratch = i;
-                    g_theme_dd_open = 0;
-                    break;
-                }
-                y += 30;
-            }
+        for (int i = 0; i < gcl_ide_theme_count(); i++) {
+            const GclIdeThemeEntry *entry = gcl_ide_theme_entry(i);
+            if (entry && ui_state_button((Rectangle){rx, cy, rw, row}, entry->name,
+                                          i == g_theme_scratch, 1, t, fs))
+                g_theme_scratch = i;
+            cy += row + gap_y;
         }
     }
-
     EndScissorMode();
-    {
-        Rectangle track = { (float)(dx + dw - 16), (float)(content_top + 4),
-            6.0f, (float)(content_h - 8) };
-        ui_vertical_scrollbar(track, content_size,
-            (float)(content_h - 20), &g_content_scroll,
-            &g_content_scroll_dragging, 0, t);
-    }
-
-    /* ---- Footer butonlar — genişlik metne göre, sağa hizalı ---- */
-    const char *apply_lbl = "Apply";
-    const char *save_lbl  = "Save";
-    const char *close_lbl = "Close";
-    int apply_w = MeasureText(apply_lbl, font_sz) + 24;
-    int save_w  = MeasureText(save_lbl, font_sz) + 24;
-    int close_w = MeasureText(close_lbl, font_sz) + 24;
-    int gap = 10;
-    int by = dy + dh - footer_h + 11;
-
-    int bx = dx + dw - 14 - close_w;
-    if (GuiButton((Rectangle){ (float)bx, (float)by, (float)close_w, 30 }, close_lbl))
-        gcl_settings_panel_close(ed);
-
-    bx -= gap + save_w;
-    if (GuiButton((Rectangle){ (float)bx, (float)by, (float)save_w, 30 }, save_lbl)) {
-        ed->settings.font_size = g_font_scratch;
-        ed->settings.theme_index = g_theme_scratch;
-        gcl_ide_settings_save(&ed->settings);
-        sync_editor_effects(ed);
-        gcl_settings_panel_close(ed);
-    }
-
-    bx -= gap + apply_w;
-    if (GuiButton((Rectangle){ (float)bx, (float)by, (float)apply_w, 30 }, apply_lbl)) {
-        ed->settings.font_size = g_font_scratch;
-        ed->settings.theme_index = g_theme_scratch;
-        gcl_ide_settings_save(&ed->settings);
-        sync_editor_effects(ed);
-        /* panel açık kalır */
+    ui_vertical_scrollbar((Rectangle){rx + rw + 3, top + 6, 6, viewport_h},
+        content_size + 12, viewport_h, &g_content_scroll, &g_content_scroll_dragging, 0, t);
+    const char *labels[] = {"Apply", "Save", "Close"};
+    int right = dx + dw - pad, by = bottom + 12;
+    for (int i = 2; i >= 0; i--) {
+        int bw = MeasureText(labels[i], fs) + 24;
+        right -= bw;
+        if (ui_button((Rectangle){right, by, bw, button_h}, labels[i], t, fs)) {
+            if (i < 2) {
+                ed->settings.font_size = g_font_scratch;
+                ed->settings.theme_index = g_theme_scratch;
+                gcl_ide_settings_save(&ed->settings);
+                sync_editor_effects(ed);
+            }
+            if (i > 0) gcl_settings_panel_close(ed);
+        }
+        right -= 8;
     }
 }
 
@@ -322,8 +199,8 @@ void draw_about_panel(Editor *ed, int w, int h, int font_sz, GclIdeTheme *t) {
     /* Yükseklik ölçülür: tanım metni sarmalı olduğu için satır sayısı
        önceden bilinemez. Sabit yükseklik, iki satırlık metinde altta
        kocaman boşluk ya da uzun metinde taşma üretirdi. */
-    int dw = 460;
-    int dh = 268;
+    int dw = 560;
+    int dh = 5 * (font_sz + 12) + 76;
     if (dw > w - 20) dw = w - 20;
     if (dh > h - 20) dh = h - 20;
     int dx = (w - dw) / 2, dy = (h - dh) / 2;
@@ -338,27 +215,15 @@ void draw_about_panel(Editor *ed, int w, int h, int font_sz, GclIdeTheme *t) {
     DrawText("GnuchanOS - GCL Language", x, yy, font_sz, t->text);
     yy += font_sz + 6;
 
-    /* TANIM METNI — raygui ile SARMALI çizilir.
-       Düz `DrawText` ile bu paragrafı çizmek, pencere genişliğini aşan tek
-       uzun bir satır üretiyordu (metin kenardan dışarı taşıyordu). `GuiLabel`,
-       TEXT_WRAP_MODE açıkken metni verilen dikdörtgenin genişliğine sarar;
-       bu yüzden cümleyi elle satırlara bölmek GEREKMEZ ve panel daraldığında
-       da metin içeride kalır. */
-    {
-        int wrap_prev = GuiGetStyle(DEFAULT, TEXT_WRAP_MODE);
-        int align_prev = GuiGetStyle(DEFAULT, TEXT_ALIGNMENT);
-        GuiSetStyle(DEFAULT, TEXT_WRAP_MODE, TEXT_WRAP_WORD);
-        GuiSetStyle(DEFAULT, TEXT_ALIGNMENT, TEXT_ALIGN_LEFT);
-        GuiLabel((Rectangle){ (float)x, (float)yy, (float)(dw - 40), 120 },
-                 "GCL (Gnuchan Language) is an educational development environment "
-                 "for game programming, with native modules and an integrated editor.");
-        GuiSetStyle(DEFAULT, TEXT_WRAP_MODE, wrap_prev);
-        GuiSetStyle(DEFAULT, TEXT_ALIGNMENT, align_prev);
+    const char *lines[] = {"GCL is a development environment for game programming.",
+                           "It includes native modules and an integrated editor."};
+    for (int i = 0; i < 2; i++) {
+        ui_text_fit(lines[i], (Rectangle){x, yy, dw - 40, font_sz + 8}, font_sz, t->text);
+        yy += font_sz + 8;
     }
-
     int ok_w = MeasureText("OK", font_sz) + 24;
-    if (GuiButton((Rectangle){ (float)(dx + dw - 14 - ok_w), (float)(dy + dh - 44), (float)ok_w, 30 }, "OK"))
-        ed->about = 0;
+    if (ui_button((Rectangle){dx + dw - 14 - ok_w, dy + dh - font_sz - 26,
+                              ok_w, font_sz + 14}, "OK", t, font_sz)) ed->about = 0;
 }
 
 /* ---------------------------------------------
@@ -425,8 +290,12 @@ void draw_help_panel(Editor *ed, int w, int h, int font_sz, GclIdeTheme *t) {
 
     /* Kısayol sütunu ile açıklama sütunu AYRI x'lerde durur; böylece kısa ve
        uzun tuş adları açıklamaları hizasız bırakmaz. */
-    int key_x = dx + 26;
-    int what_x = dx + 26 + 190;
+    int key_x = dx + 20;
+    int key_w = 0;
+    for (int i = 0; i < row_count; i++)
+        key_w = (int)fmaxf(key_w, MeasureText(rows[i].keys, font_sz));
+    key_w = (int)fminf(key_w, dw * 0.42f);
+    int what_x = key_x + key_w + 16;
     int row_y = dy + header_h + 8;
     int clip_h = dy + dh - footer_h - row_y;
     int content_height = row_count*row_h;
@@ -443,8 +312,8 @@ void draw_help_panel(Editor *ed, int w, int h, int font_sz, GclIdeTheme *t) {
     BeginScissorMode(dx + 6, row_y, dw - 18, clip_h);
     for (int i = 0; i < row_count; i++) {
         int y = row_y + i*row_h - (int)ed->help_scroll;
-        DrawText(rows[i].keys, key_x, y, font_sz, t->accent);
-        DrawText(rows[i].what, what_x, y, font_sz, t->text);
+        ui_text_fit(rows[i].keys, (Rectangle){key_x, y, key_w, row_h}, font_sz, t->accent);
+        ui_text_fit(rows[i].what, (Rectangle){what_x, y, dx + dw - 20 - what_x, row_h}, font_sz, t->text);
     }
     EndScissorMode();
     {
@@ -455,6 +324,7 @@ void draw_help_panel(Editor *ed, int w, int h, int font_sz, GclIdeTheme *t) {
     }
 
     int ok_w = MeasureText("Close", font_sz) + 28;
-    if (GuiButton((Rectangle){ (float)(dx + dw - 14 - ok_w), (float)(dy + dh - 44), (float)ok_w, 30 }, "Close"))
+    if (ui_button((Rectangle){dx + dw - 14 - ok_w, dy + dh - font_sz - 26,
+                              ok_w, font_sz + 14}, "Close", t, font_sz))
         ed->help_open = 0;
 }

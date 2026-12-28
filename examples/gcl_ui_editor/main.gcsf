@@ -1,0 +1,25 @@
+#native <Raylib>
+#native <ui>
+
+int main() {
+    Raylib.InitWindow(640, 480, "GCL UI Editor Demo");
+    Raylib.SetTargetFPS(60);
+    int running = 1;
+
+    while (running && !Raylib.WindowShouldClose()) {
+        Raylib.BeginDrawing();
+        Raylib.ClearBackground(Raylib.RAYWHITE);
+
+        int action = ui.ui.start();
+        ui.ui.end();
+
+        Raylib.EndDrawing();
+
+        if (action == 3) {
+            running = 0;
+        }
+    }
+
+    Raylib.CloseWindow();
+    return 0;
+}

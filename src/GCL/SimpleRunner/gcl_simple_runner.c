@@ -502,6 +502,31 @@ static char *resolve_include(Preproc *pp, const char *fname, char *full_buf, siz
     return NULL;
 }
 
+static int pp_directive_is(const char *q, const char *name);
+
+/* Editor layouts are source modules. Only files carrying the editor marker
+   are eligible for #native resolution; ordinary native modules keep their ABI. */
+static int pp_ui_native_include(Preproc *pp, const char *q, char *directive, size_t capacity) {
+    if (!pp_directive_is(q, "native")) return 0;
+    const char *start = strchr(q, '<');
+    const char *end = start ? strchr(start + 1, '>') : NULL;
+    if (!start || !end || end <= start + 1 || end - start > 64) return 0;
+    for (const char *p = start + 1; p < end; p++)
+        if (!((*p >= 'A' && *p <= 'Z') || (*p >= 'a' && *p <= 'z') ||
+              *p == '_' || (p > start + 1 && *p >= '0' && *p <= '9'))) return 0;
+    char filename[80], full[4096], marker[64];
+    snprintf(filename, sizeof(filename), "%.*s.gcsf", (int)(end - start - 1), start + 1);
+    if (!resolve_include(pp, filename, full, sizeof(full))) return 0;
+    FILE *f = fopen(full, "rb");
+    if (!f) return 0;
+    int marked = fgets(marker, sizeof(marker), f) &&
+        strncmp(marker, "// GCL_UI_LAYOUT_V1", 18) == 0;
+    fclose(f);
+    if (!marked) return 0;
+    int n = snprintf(directive, capacity, "include <%s>", filename);
+    return n > 0 && (size_t)n < capacity;
+}
+
 static char *read_text_file(const char *path) {
     FILE *f = fopen(path, "rb");
     if (!f) return NULL;
@@ -943,6 +968,9 @@ static char *pp_process(Preproc *pp, const char *src, int *include_errors,
                 free(out);
                 return NULL;
             }
+            char ui_directive[96];
+            if (directive_active && pp_ui_native_include(pp, q, ui_directive, sizeof(ui_directive)))
+                q = ui_directive;
             if (directive_active) pp_collect_directive(pp, q);
 
             if (strncmp(q, "include", 7) == 0) {

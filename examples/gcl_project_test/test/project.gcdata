@@ -1,0 +1,11 @@
+{
+  "project_name": "test",
+  "developer_name": "developer",
+  "version": 0.100,
+  "icon": "assets/icon.png",
+  "single_bundle": false,
+  "gcl_include_path": "include",
+  "gcl_lib_path": "lib",
+  "gcl_external_path": "external",
+  "raylib_asset_directory_path": "assets"
+}

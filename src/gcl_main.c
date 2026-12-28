@@ -56,6 +56,9 @@ extern int gcl_debug;
 
 /* Project icon — default icon for `gcl -new` + build-time exe icon (gcl_icon.c) */
 #include "gcl_icon.h"
+#ifdef GCL_UI_EDITOR
+int gcl_ui_editor_run(const char *project);
+#endif
 
 /* IDE — loaded as a separate DLL (Programs/ide.dll|.so). This keeps gcl.exe small. */
 #ifdef _WIN32
@@ -1243,6 +1246,7 @@ static void usage(FILE *out) {
         "  -run <file.gcsf> [args...]       Run a GCL script\n"
         "  -debug -run <file.gcsf> [args...] Run with GCL debug diagnostics\n"
         "  -ide [file]                      Open the IDE, optionally with a file\n"
+        "  -ui_editor [project-directory]  Open the visual UI editor\n"
         "  run <file.gcsf> [args...]        Installed script runner alias\n"
         "\n"
         "C development\n"
@@ -1300,7 +1304,7 @@ static size_t command_edit_distance(const char *a, const char *b) {
 
 static void unknown_command_error(const char *command) {
     static const char *known[] = {
-        "-help", "--help", "-h", "-ide", "-run", "-debug", "-test", "-ctest",
+        "-help", "--help", "-h", "-ide", "-ui_editor", "-run", "-debug", "-test", "-ctest",
         "-crun", "-cbuild", "-build", "-new"
     };
     const char *suggestion = NULL;
@@ -1393,6 +1397,20 @@ int main(int argc, char **argv) {
 #endif
         /* default: IDE */
         return run_ide(NULL);
+    }
+
+    if (strcmp(argv[1], "-ui_editor") == 0) {
+        if (argc > 3 || (argc == 3 && option_token(argv[2]))) {
+            command_usage_error("-ui_editor", "expected at most one project directory.",
+                                "-ui_editor [project-directory]");
+            return 2;
+        }
+#ifdef GCL_UI_EDITOR
+        return gcl_ui_editor_run(argc == 3 ? argv[2] : NULL);
+#else
+        fprintf(stderr, "Error: UI editor requires a graphics-enabled desktop GCL build.\n");
+        return 1;
+#endif
     }
 
     if (strcmp(argv[1], "-ide") == 0) {

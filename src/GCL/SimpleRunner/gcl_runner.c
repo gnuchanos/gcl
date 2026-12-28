@@ -3902,6 +3902,24 @@ static double eval_expr(GclExpr *e, Runner *r) {
             /* modül member çağrısı: Math.fn(...), Stdio.fn(...), Embed.fn(...) */
             if (callee && callee->kind == AST_EXPR_MEMBER) {
                 GclExpr *base = callee->left;
+                /* Generated UI modules expose name.ui.start() and name.ui.end().
+                   Their bodies remain ordinary GCL functions. */
+                if (base && base->kind == AST_EXPR_MEMBER && base->member_name &&
+                    strcmp(base->member_name, "ui") == 0 && base->left &&
+                    base->left->kind == AST_EXPR_VAR && callee->member_name &&
+                    (!strcmp(callee->member_name, "start") || !strcmp(callee->member_name, "end"))) {
+                    char function_name[128];
+                    int n = snprintf(function_name, sizeof(function_name), "%s_ui_%s",
+                                     base->left->name, callee->member_name);
+                    FuncDef *fd = n > 0 && (size_t)n < sizeof(function_name)
+                                      ? find_func(r->env, function_name) : NULL;
+                    if (!fd) {
+                        runtime_errorf(span_of_expr(e), "UI '%s' is not loaded; add #native <%s>",
+                                       base->left->name, base->left->name);
+                        return 0.0;
+                    }
+                    return call_user_func(r, fd, e->args, e->arg_count, span_of_expr(e));
+                }
                 if (base && base->kind == AST_EXPR_VAR) {
                     /* Modul sahipli struct uzerinde metot cagrisi (PLAYER.Move(),
                        Terrain.Draw()): once LastSlot tasiyici modul denenir.

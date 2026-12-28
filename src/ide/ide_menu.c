@@ -13,19 +13,21 @@ static void copy_fixed(char *dst, size_t dstsz, const char *src) {
    Menu
    --------------------------------------------- */
 
-const char *g_menu_titles[] = { "File", "View", "Project", "Help", NULL };
-const char *g_menu_items[4][8] = {
+const char *g_menu_titles[] = { "File", "View", "Project", "Editors", "Help", NULL };
+const char *g_menu_items[5][8] = {
     { "Open File", "Open Directory", "Save", "Save As", "Run", NULL },
     { "Toggle Explorer", "Output", "Split On", "Settings", "About", NULL },
     { "New Project", "Open Project", "Run Project", "Build Project",
       "Stop Process", NULL },
+    { "UI Editor", NULL },
     { "Keyboard Shortcuts", NULL }
 };
-MenuAction g_menu_actions[4][8] = {
+MenuAction g_menu_actions[5][8] = {
     { MACT_OPEN_FILE, MACT_OPEN_DIRECTORY, MACT_SAVE, MACT_SAVE_AS, MACT_RUN },
     { MACT_TOGGLE_EXPLORER, MACT_TOGGLE_OUTPUT, MACT_TOGGLE_SPLIT_VIEW, MACT_SETTINGS, MACT_ABOUT },
     { MACT_NEW_PROJECT, MACT_OPEN_PROJECT, MACT_RUN_PROJECT,
       MACT_BUILD_PROJECT, MACT_STOP_PROCESS },
+    { MACT_UI_EDITOR },
     { MACT_HELP }
 };
 
@@ -180,6 +182,9 @@ void menu_action_run(Editor *ed, MenuAction a) {
                 free(p);
             }
         } break;
+        case MACT_UI_EDITOR:
+            gcl_ide_ui_editor_open(ed);
+            break;
         case MACT_RUN_PROJECT:
             if (ed->current_project[0]) editor_run_project(ed);
             else {

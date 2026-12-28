@@ -110,31 +110,113 @@ void textbox_process(char *buf, size_t bufsz, size_t *caret, size_t *sel) {
     }
 }
 
-void ui_draw_centered_label(Rectangle r, const char *label,
-                            const GclIdeTheme *t, int font_sz, Color color) {
-    int available = (int)r.width - 16;
-    int text_w;
-    int x;
-    if (!label || !label[0] || available <= 0) return;
-    text_w = MeasureText(label, font_sz);
-    x = text_w <= available
-        ? (int)(r.x + (r.width - (float)text_w) * 0.5f)
-        : (int)r.x + 8;
-    BeginScissorMode((int)r.x + 4, (int)r.y, (int)r.width - 8, (int)r.height);
-    DrawText(label, x, (int)(r.y + (r.height - (float)font_sz) * 0.5f), font_sz, color);
-    EndScissorMode();
-    (void)t;
+static float ui_channel(unsigned char v) {
+    float c = v / 255.0f;
+    return c <= 0.04045f ? c / 12.92f : powf((c + 0.055f) / 1.055f, 2.4f);
+}
+static float ui_luminance(Color c) {
+    return 0.2126f * ui_channel(c.r) + 0.7152f * ui_channel(c.g) + 0.0722f * ui_channel(c.b);
+}
+static float ui_contrast(Color a, Color b) {
+    float x = ui_luminance(a), y = ui_luminance(b);
+    return (fmaxf(x, y) + 0.05f) / (fminf(x, y) + 0.05f);
+}
+Color ui_contrast_text(Color background, Color preferred) {
+    if (ui_contrast(background, preferred) >= 4.5f) return preferred;
+    return ui_contrast(background, WHITE) >= ui_contrast(background, BLACK) ? WHITE : BLACK;
 }
 
-int ui_button(Rectangle r, const char *label, const GclIdeTheme *t, int font_sz) {
-    bool hover = CheckCollisionPointRec(GetMousePosition(), r);
+/* Fit using the same font measurement used by DrawText. Keep UTF-8 sequences
+   intact when shortening a long path or label. */
+static const char *ui_fit_text(const char *text, int width, int font_sz,
+                               char *out, size_t cap) {
+    if (!text || width <= 0 || cap < 5) return "";
+    if (strlen(text) < cap && MeasureText(text, font_sz) <= width) return text;
+    size_t limit = strlen(text);
+    if (limit > cap - 4) limit = cap - 4;
+    size_t low = 0, high = limit, best = 0;
+    while (low <= high) {
+        size_t mid = low + (high - low) / 2;
+        size_t n = mid;
+        while (n && ((unsigned char)text[n] & 0xc0) == 0x80) n--;
+        memcpy(out, text, n);
+        memcpy(out + n, "...", 4);
+        if (MeasureText(out, font_sz) <= width) {
+            best = n;
+            low = mid + 1;
+        } else {
+            if (!mid) break;
+            high = mid - 1;
+        }
+    }
+    memcpy(out, text, best);
+    memcpy(out + best, "...", 4);
+    return MeasureText(out, font_sz) <= width ? out : "";
+}
+void ui_text_fit(const char *text, Rectangle bounds, int font_sz, Color color) {
+    char fitted[4096];
+    const char *s = ui_fit_text(text, (int)bounds.width, font_sz, fitted, sizeof(fitted));
+    if (bounds.width <= 0 || bounds.height < font_sz) return;
+    DrawText(s, (int)bounds.x, (int)(bounds.y + (bounds.height - font_sz) / 2), font_sz, color);
+}
+/* Wrap words and long paths without splitting UTF-8 sequences. A zero
+   height measures the required number of lines without drawing. */
+int ui_text_wrap(const char *text, Rectangle bounds, int fs, Color color) {
+    if (!text || bounds.width < 1) return 0;
+    int lines = 0, line_h = fs + 5;
+    const char *p = text;
+    while (*p) {
+        char line[512];
+        size_t n = 0, space = 0;
+        while (p[n] && p[n] != '\n' && n + 4 < sizeof(line)) {
+            size_t next = n + 1;
+            while (((unsigned char)p[next] & 0xc0) == 0x80) next++;
+            memcpy(line, p, next);
+            line[next] = 0;
+            if (MeasureText(line, fs) > bounds.width && n) break;
+            n = next;
+            if (p[n - 1] == ' ') space = n;
+        }
+        size_t consumed = n;
+        if (p[n] && p[n] != '\n' && space) consumed = space;
+        memcpy(line, p, consumed);
+        size_t shown = consumed;
+        while (shown && line[shown - 1] == ' ') shown--;
+        line[shown] = 0;
+        if ((lines + 1) * line_h <= bounds.height)
+            DrawText(line, (int)bounds.x, (int)bounds.y + lines * line_h, fs, color);
+        p += consumed;
+        if (*p == '\n') p++;
+        lines++;
+    }
+    return lines;
+}
+void ui_draw_centered_label(Rectangle r, const char *label,
+                            const GclIdeTheme *t, int font_sz, Color color) {
+    char fitted[4096];
+    int padding = r.width < 40 ? 2 : 8;
+    const char *s = ui_fit_text(label, (int)r.width - padding, font_sz, fitted, sizeof(fitted));
+    if (r.height < font_sz || r.width <= 8) return;
+    int tw = MeasureText(s, font_sz);
+    DrawText(s, (int)(r.x + (r.width - tw) * 0.5f),
+             (int)(r.y + (r.height - font_sz) * 0.5f), font_sz, color);
+    (void)t;
+}
+int ui_state_button(Rectangle r, const char *label, int selected, int enabled,
+                    const GclIdeTheme *t, int font_sz) {
+    if (r.width <= 0 || r.height <= 0) return 0;
+    Vector2 mouse = GetMousePosition();
+    bool hover = enabled && ui_clip_contains(mouse) && CheckCollisionPointRec(mouse, r);
     bool pressed = hover && IsMouseButtonDown(MOUSE_BUTTON_LEFT);
-    Color bg = pressed ? t->selection : (hover ? t->accent : t->panel_bg);
+    Color bg = (selected && enabled) || pressed ? t->selection : hover ? t->accent : t->panel_bg;
     DrawRectangleRec(r, bg);
-    DrawRectangleLinesEx(r, 1.0f, t->accent);
-    ui_draw_centered_label(r, label, t, font_sz,
-                           pressed || hover ? WHITE : t->text);
+    DrawRectangleLinesEx(r, 1, selected || hover ? t->accent : t->gutter);
+    Color fg = enabled ? ui_contrast_text(bg, t->text) : ui_contrast_text(bg, t->gutter);
+    ui_draw_centered_label(r, label, t, font_sz, fg);
     return hover && IsMouseButtonPressed(MOUSE_BUTTON_LEFT);
+}
+int ui_button(Rectangle r, const char *label, const GclIdeTheme *t, int font_sz) {
+    return ui_state_button(r, label, 0, 1, t, font_sz);
 }
 
 void ui_vertical_scrollbar(Rectangle track, float content_size,
@@ -184,15 +266,17 @@ void ui_vertical_scrollbar(Rectangle track, float content_size,
 
 int ui_checkbox(Rectangle r, const char *label, int checked, const GclIdeTheme *t, int font_sz) {
     bool hover = CheckCollisionPointRec(GetMousePosition(), r);
-    Rectangle box = { r.x, r.y + (r.height - 16) / 2, 16, 16 };
+    float size = fminf(r.height - 4, font_sz + 2);
+    Rectangle box = { r.x, r.y + (r.height - size) / 2, size, size };
     DrawRectangleRec(box, t->popup_bg);
     DrawRectangleLinesEx(box, 1.0f, hover ? t->accent : t->gutter);
     if (checked) {
         DrawRectangle((int)(box.x + 3), (int)(box.y + 3), (int)(box.width - 6), (int)(box.height - 6), t->accent);
     }
-    DrawText(label, (int)(r.x + 22), (int)(r.y + (r.height - font_sz) / 2), font_sz,
-             checked ? t->accent : t->text);
-    return CheckCollisionPointRec(GetMousePosition(), box) && IsMouseButtonPressed(MOUSE_BUTTON_LEFT);
+    ui_text_fit(label, (Rectangle){r.x + size + 8, r.y, r.width - size - 8, r.height},
+                font_sz, checked ? t->accent : t->text);
+    return ui_clip_contains(GetMousePosition()) && CheckCollisionPointRec(GetMousePosition(), r) &&
+           IsMouseButtonPressed(MOUSE_BUTTON_LEFT);
 }
 
 int ui_slider(Rectangle r, const char *label, int *val, int min, int max, const GclIdeTheme *t, int font_sz) {
@@ -277,7 +361,10 @@ int ui_label_textbox(Rectangle r, char *buf, size_t bufsz, int focused, size_t *
        CRITICAL: CLIP the text area with scissor. Otherwise long path/input text
        overflows the right edge of the box - the cause of the "text overflows the box" look. */
     BeginScissorMode((int)(r.x + 6), (int)(r.y + 2), (int)(r.width - 12), (int)(r.height - 4));
-    gcl_draw_text_f(buf + start, (float)(r.x + 6), (int)(r.y + (r.height - font_sz) / 2), font_sz, t->text);
+    if (focused)
+        gcl_draw_text_f(buf + start, (float)(r.x + 6), (int)(r.y + (r.height - font_sz) / 2), font_sz, t->text);
+    else
+        ui_text_fit(buf, (Rectangle){r.x + 6, r.y, r.width - 12, r.height}, font_sz, t->text);
     EndScissorMode();
 
     /* Draw the caret. */
@@ -291,7 +378,8 @@ int ui_label_textbox(Rectangle r, char *buf, size_t bufsz, int focused, size_t *
     }
 
     /* Mouse click: caret relative to the visible area. */
-    if (CheckCollisionPointRec(GetMousePosition(), r) && IsMouseButtonPressed(MOUSE_BUTTON_LEFT)) {
+    if (ui_clip_contains(GetMousePosition()) && CheckCollisionPointRec(GetMousePosition(), r) &&
+        IsMouseButtonPressed(MOUSE_BUTTON_LEFT)) {
         int rel = (int)(GetMousePosition().x - ((float)r.x + 6));
         if (rel < 0) rel = 0;
         size_t col = (size_t)(rel / cw) + (size_t)start;
@@ -306,8 +394,9 @@ int ui_label_textbox(Rectangle r, char *buf, size_t bufsz, int focused, size_t *
 void draw_panel_frame(Rectangle r, const char *title, const GclIdeTheme *t, int font_sz) {
     DrawRectangleRec(r, t->panel_bg);
     DrawRectangleLinesEx(r, 1.0f, t->accent);
-    DrawRectangleRec((Rectangle){r.x + 1, r.y + 1, r.width - 2, 28}, t->popup_bg);
-    DrawText(title, (int)(r.x + 12), (int)(r.y + 6), font_sz, t->accent);
+    float header_h = (float)font_sz + 14;
+    DrawRectangleRec((Rectangle){r.x + 1, r.y + 1, fmaxf(0, r.width - 2), header_h}, t->popup_bg);
+    ui_text_fit(title, (Rectangle){r.x + 12, r.y + 1, r.width - 24, header_h}, font_sz, t->accent);
 }
 
 /* ---------------------------------------------

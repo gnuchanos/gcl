@@ -1,0 +1,16 @@
+#native <Stdio>
+#native <Raylib>
+
+int main() {
+    Stdio.printf("Hello, GCL!\n");
+    Raylib.InitWindow(800, 600, "GCL Project");
+    Raylib.SetTargetFPS(60);
+    while (!Raylib.WindowShouldClose()) {
+        Raylib.BeginDrawing();
+        Raylib.ClearBackground(Raylib.BLACK);
+        Raylib.DrawText("GCL Project", 20, 20, 20, Raylib.WHITE);
+        Raylib.EndDrawing();
+    }
+    Raylib.CloseWindow();
+    return 0;
+}
